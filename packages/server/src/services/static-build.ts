@@ -24,10 +24,15 @@ export function staticRecipe(command: string, directory: string) {
 	const build = command.trim();
 	const ruby = /^bundle\s/.test(build);
 	const hugo = /^hugo\s/.test(build);
+	const image = ruby
+		? process.env.DOKPLOY_STATIC_RUBY_IMAGE
+		: process.env.DOKPLOY_STATIC_NODE_IMAGE;
+	if (image && !/^[a-z0-9][a-z0-9._:/@-]*$/i.test(image))
+		throw new Error("Invalid static builder image");
 	const lines = [
 		"# syntax=docker/dockerfile:1.19",
 		"FROM " +
-			(ruby ? "ruby:3.3-bookworm" : "node:22-bookworm-slim") +
+			(image ?? (ruby ? "ruby:3.3-bookworm" : "node:22-bookworm-slim")) +
 			" AS builder",
 		...(hugo
 			? [
@@ -35,16 +40,20 @@ export function staticRecipe(command: string, directory: string) {
 				]
 			: []),
 		"WORKDIR /workspace",
-		"COPY --exclude=.git --exclude=.env* --exclude=.npmrc --exclude=*.pem --exclude=*.key --exclude=node_modules --chown=1000:1000 . .",
+		"COPY --exclude=.git --exclude=.gitignore --exclude=.github --exclude=.gitattributes --exclude=.editorconfig --exclude=.dockerignore --exclude=README* --exclude=LICENSE* --exclude=CNAME --exclude=.env* --exclude=.npmrc --exclude=*.pem --exclude=*.key --exclude=node_modules --chown=1000:1000 . .",
 		"RUN chown 1000:1000 /workspace",
 		"USER 1000:1000",
 		"ENV HOME=/tmp",
 	];
 	if (build) {
-		if (ruby) lines.push("ENV BUNDLE_PATH=/tmp/bundle", "RUN bundle install");
+		if (ruby)
+			lines.push(
+				"ENV BUNDLE_PATH=/tmp/bundle",
+				"RUN --network=none bundle install --local",
+			);
 		else if (!hugo) {
 			lines.push(
-				"RUN if [ -f package.json ]; then npm install --include=dev --ignore-scripts; fi",
+				"RUN --network=none if [ -f package.json ]; then npm install --offline --include=dev --ignore-scripts; fi",
 				"RUN --network=none if [ -f package.json ]; then npm rebuild; fi",
 			);
 		}

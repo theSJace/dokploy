@@ -41,12 +41,13 @@ import {
 } from "@aws-sdk/client-route-53";
 import {
 	DeleteObjectsCommand,
+	HeadObjectCommand,
 	ListObjectsV2Command,
 	S3Client,
 } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 import { db } from "@dokploy/server/db";
-import { awsDeployments } from "@dokploy/server/db/schema";
+import { applications, awsDeployments } from "@dokploy/server/db/schema";
 import { TRPCError } from "@trpc/server";
 import { and, eq, lt, ne, or } from "drizzle-orm";
 import mime from "mime-types";
@@ -130,7 +131,7 @@ export const createAwsDeployment = async (
 ) => {
 	const [record] = await db
 		.insert(awsDeployments)
-		.values({ ...input, ...sealAwsCredentials(input) })
+		.values({ ...input, updatedAt: new Date(), ...sealAwsCredentials(input) })
 		.returning();
 	if (!record) {
 		throw new TRPCError({
@@ -166,6 +167,7 @@ export const updateAwsDeployment = async (
 	awsDeploymentId: string,
 	data: Partial<typeof awsDeployments.$inferInsert>,
 	lease?: Date,
+	expected?: Date,
 ) => {
 	const changesKeys =
 		data.awsAccessKeyId !== undefined || data.awsSecretAccessKey !== undefined;
@@ -189,6 +191,7 @@ export const updateAwsDeployment = async (
 		.where(
 			and(
 				eq(awsDeployments.awsDeploymentId, awsDeploymentId),
+				expected ? eq(awsDeployments.updatedAt, expected) : undefined,
 				lease
 					? and(
 							eq(awsDeployments.status, "provisioning"),
@@ -212,21 +215,34 @@ export const updateAwsDeployment = async (
 };
 
 export const removeAwsDeployment = async (awsDeploymentId: string) => {
-	const [removed] = await db
-		.delete(awsDeployments)
-		.where(
-			and(
-				eq(awsDeployments.awsDeploymentId, awsDeploymentId),
-				ne(awsDeployments.status, "provisioning"),
-			),
+	return db.transaction(async (tx) => {
+		const [config] = await tx
+			.select()
+			.from(awsDeployments)
+			.where(eq(awsDeployments.awsDeploymentId, awsDeploymentId))
+			.for("update");
+		if (
+			!config ||
+			config.status === "provisioning" ||
+			config.cfStackName ||
+			config.cfStackId ||
+			config.cloudfrontDistributionId ||
+			config.route53HostedZoneId
 		)
-		.returning();
-	if (!removed)
-		throw new TRPCError({
-			code: "CONFLICT",
-			message: "Deployment busy or no longer available",
-		});
-	return removed;
+			throw new TRPCError({
+				code: "CONFLICT",
+				message:
+					"Keep provisioned AWS settings for reuse. Switch to server deployments to stop publishing. Manage stack and DNS cleanup separately.",
+			});
+		await tx
+			.update(applications)
+			.set({ deploymentTarget: "server" })
+			.where(eq(applications.applicationId, config.applicationId));
+		await tx
+			.delete(awsDeployments)
+			.where(eq(awsDeployments.awsDeploymentId, awsDeploymentId));
+		return config;
+	});
 };
 
 // ---------------------------------------------------------------------------
@@ -349,13 +365,22 @@ async function deployCloudFormationStack(
 	if (
 		stack &&
 		(!stack.StackId ||
-			stack.StackId !== config.cfStackId ||
+			(config.cfStackId
+				? stack.StackId !== config.cfStackId
+				: stack.StackName !== config.cfStackName ||
+					stack.StackName !== stackName) ||
 			!stack.Tags?.some(
 				(t) => t.Key === tags[0]?.Key && t.Value === config.awsDeploymentId,
 			))
 	)
 		throw new Error("Existing stack does not belong to this deployment");
 	let arn = stack?.StackId;
+	if (arn && !config.cfStackId)
+		await updateAwsDeployment(
+			config.awsDeploymentId,
+			{ cfStackId: arn },
+			config.updatedAt,
+		);
 	// A failed initial create cannot be updated. Never remove a working stack
 	// or a stack whose identity has changed since DescribeStacks.
 	if (stack?.StackStatus === "ROLLBACK_COMPLETE") {
@@ -366,6 +391,11 @@ async function deployCloudFormationStack(
 		await waitUntilStackDeleteComplete(
 			{ client: cfn, maxWaitTime: 900 },
 			target,
+		);
+		await updateAwsDeployment(
+			config.awsDeploymentId,
+			{ cfStackId: null },
+			config.updatedAt,
 		);
 		stack = undefined;
 	}
@@ -546,10 +576,16 @@ export const provisionAWSInfrastructure = async (
 	awsDeploymentId: string,
 	appName: string,
 	logFn: (msg: string) => void | Promise<void> = console.log,
-): Promise<void> => {
-	const config = await updateAwsDeployment(awsDeploymentId, {
-		status: "provisioning",
-	});
+	expected?: Date,
+): Promise<AwsDeployment> => {
+	const config = await updateAwsDeployment(
+		awsDeploymentId,
+		{
+			status: "provisioning",
+		},
+		undefined,
+		expected,
+	);
 	const save = (data: Partial<typeof awsDeployments.$inferInsert>) =>
 		updateAwsDeployment(awsDeploymentId, data, config.updatedAt);
 
@@ -639,19 +675,35 @@ export const provisionAWSInfrastructure = async (
 			);
 		}
 
-		await save({
+		const active = await save({
 			status: "active",
 			provisioningLog: null,
 		});
 		await logFn("[AWS] Infrastructure provisioning complete ✓");
-	} catch (err: any) {
-		const message =
-			"Provisioning failed. Check the CloudFormation events and deployment settings.";
-		await save({
-			status: "error",
-			provisioningLog: message,
-		});
-		await logFn(`[AWS] Provisioning failed: ${message}`);
+		return active;
+	} catch (err) {
+		const cause = err instanceof Error ? err.message : "";
+		const message = cause.startsWith("Could not find a Route 53 hosted zone")
+			? "No matching public Route 53 hosted zone. Check the domain and AWS account."
+			: cause.startsWith("Configure DOKPLOY_AWS_ENCRYPTION_KEY")
+				? "Configure DOKPLOY_AWS_ENCRYPTION_KEY on the server."
+				: [
+							"DNS name already belongs to another target",
+							"Existing stack does not belong to this deployment",
+							"CloudFormation operation timed out",
+						].includes(cause)
+					? cause
+					: "Provisioning failed. Check the CloudFormation events and deployment settings.";
+		try {
+			await save({ status: "error", provisioningLog: message });
+		} catch {
+			console.warn("Could not record provisioning failure");
+		}
+		try {
+			await logFn("[AWS] " + message);
+		} catch {
+			console.warn("Could not log provisioning failure");
+		}
 		throw err;
 	}
 };
@@ -666,7 +718,8 @@ async function collectFiles(dir: string): Promise<string[]> {
 	for (const entry of entries) {
 		const full = path.join(dir, entry.name);
 		if (
-			entry.name.startsWith(".") ||
+			(entry.name.startsWith(".") &&
+				!(entry.isDirectory() && entry.name === ".well-known")) ||
 			/^(?:secrets?|credentials?|id_rsa|id_ed25519|node_modules)(?:[.-]|$)|\.(?:pem|key|p12|pfx|jks|env|sql|sqlite|bak)$/i.test(
 				entry.name,
 			)
@@ -707,6 +760,11 @@ export const syncStaticFilesWithS3 = async (
 			localFiles.some(
 				(f) =>
 					!allowed.test(f) &&
+					![
+						".well-known/assetlinks.json",
+						".well-known/apple-app-site-association",
+						".well-known/security.txt",
+					].includes(path.relative(localDir, f)) &&
 					!["robots.txt", "sitemap.xml", "manifest.json"].includes(
 						path.relative(localDir, f),
 					),
@@ -722,6 +780,8 @@ export const syncStaticFilesWithS3 = async (
 
 	if (!localFiles.length)
 		throw new Error("Refusing to publish an empty directory");
+	if (!localKeys.has("index.html"))
+		throw new Error("Static site requires index.html at the publish root");
 	// ── Step 2: List all existing S3 keys (paginated) ─────────────────────
 	const existingKeys = new Set<string>();
 	let continuationToken: string | undefined;
@@ -755,6 +815,7 @@ export const syncStaticFilesWithS3 = async (
 						Key: key,
 						Body: createReadStream(filePath),
 						ContentType: contentType,
+						Metadata: { dokploy: config.awsDeploymentId },
 					},
 				});
 				await upload.done();
@@ -765,7 +826,15 @@ export const syncStaticFilesWithS3 = async (
 			if (result.status === "rejected") throw result.reason;
 	}
 	// ── Step 4: Delete stale keys (in S3 but not in local build) ──────────
-	const staleKeys = [...existingKeys].filter((k) => !localKeys.has(k));
+	const staleKeys: string[] = [];
+	for (const key of existingKeys) {
+		if (localKeys.has(key)) continue;
+		const object = await s3.send(
+			new HeadObjectCommand({ Bucket: bucketName, Key: key }),
+		);
+		if (object.Metadata?.dokploy === config.awsDeploymentId)
+			staleKeys.push(key);
+	}
 	if (staleKeys.length > 0) {
 		await logFn(
 			`[AWS] Removing ${staleKeys.length} stale file(s) from s3://${bucketName}…`,
@@ -824,31 +893,39 @@ export const invalidateCloudFrontCache = async (
  *   3. Invalidate CloudFront cache
  */
 export const deployStaticToAWS = async (
-	applicationId: string,
+	snapshot: AwsDeployment,
 	appName: string,
 	localPublishDir: string,
 	logFn: (msg: string) => void | Promise<void> = console.log,
 ): Promise<void> => {
-	let config = await findAwsDeploymentByApplicationId(applicationId);
-	if (!config) {
-		throw new TRPCError({
-			code: "NOT_FOUND",
-			message: "AWS deployment configuration not found for this application",
-		});
-	}
-
-	// Auto-provision if not yet done
-	if (config.status === "provisioning" && !provisionExpired(config))
-		throw new Error("AWS provisioning in progress");
+	let config = snapshot;
 	if (config.status !== "active" || !config.s3BucketName) {
-		await provisionAWSInfrastructure(config.awsDeploymentId, appName, logFn);
-		config = await findAwsDeploymentById(config.awsDeploymentId);
+		config = await provisionAWSInfrastructure(
+			config.awsDeploymentId,
+			appName,
+			logFn,
+			config.updatedAt,
+		);
 	}
-
-	if (config.status !== "active")
-		throw new Error("AWS provisioning incomplete");
-	await syncStaticFilesWithS3(config, localPublishDir, logFn);
-	await invalidateCloudFrontCache(config, logFn);
+	// Hold a database row lock through publication across all deployment workers.
+	await db.transaction(async (tx) => {
+		const [locked] = await tx
+			.select()
+			.from(awsDeployments)
+			.where(eq(awsDeployments.awsDeploymentId, config.awsDeploymentId))
+			.for("update", { noWait: true });
+		if (
+			!locked ||
+			locked.status !== "active" ||
+			locked.applicationId !== config.applicationId ||
+			locked.updatedAt.getTime() !== config.updatedAt.getTime()
+		)
+			throw new Error(
+				"AWS settings changed during build. Rebuild before publishing.",
+			);
+		await syncStaticFilesWithS3(locked, localPublishDir, logFn);
+		await invalidateCloudFrontCache(locked, logFn);
+	});
 
 	const liveUrl = config.subdomain
 		? `https://${config.subdomain}`

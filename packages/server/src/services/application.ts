@@ -32,6 +32,7 @@ import { cloneGitlabRepository } from "@dokploy/server/utils/providers/gitlab";
 import { createTraefikConfig } from "@dokploy/server/utils/traefik/application";
 import { TRPCError } from "@trpc/server";
 import { eq } from "drizzle-orm";
+import { quote } from "shell-quote";
 import type { z } from "zod";
 import { encodeBase64 } from "../utils/docker/utils";
 import { getDokployUrl } from "./admin";
@@ -173,6 +174,17 @@ export const updateApplicationStatus = async (
 	return application;
 };
 
+const deploymentLogger =
+	(serverId: string | null | undefined, logPath: string) =>
+	async (msg: string) => {
+		const encoded = encodeBase64(`${msg}\n`);
+		const logCmd = `echo "${encoded}" | base64 -d >> ${quote([logPath])}`;
+		if (serverId) {
+			await execAsyncRemote(serverId, logCmd);
+		} else {
+			await execAsync(logCmd);
+		}
+	};
 async function publishStatic(
 	application: Awaited<ReturnType<typeof findApplicationById>>,
 	log: string,
@@ -199,18 +211,13 @@ async function publishStatic(
 					withServerSftp(serverId, (sftp) => downloadOutput(sftp, from, to))
 			: undefined,
 		publish: (dir) =>
-			deployStaticToAWS(
-				application.applicationId,
-				application.appName,
-				dir,
-				async (message) => {
-					try {
-						await append(message);
-					} catch {
-						console.warn("Could not write AWS deployment log");
-					}
-				},
-			),
+			deployStaticToAWS(config, application.appName, dir, async (message) => {
+				try {
+					await append(message);
+				} catch {
+					console.warn("Could not write AWS deployment log");
+				}
+			}),
 	});
 }
 
@@ -238,15 +245,7 @@ export const deployApplication = async ({
 	});
 
 	// Helper: append a plain-text message to the deployment log
-	const appendToLog = async (msg: string) => {
-		const encoded = encodeBase64(`${msg}\n`);
-		const logCmd = `echo "${encoded}" | base64 -d >> "${deployment.logPath}"`;
-		if (serverId) {
-			await execAsyncRemote(serverId, logCmd);
-		} else {
-			await execAsync(logCmd);
-		}
-	};
+	const appendToLog = deploymentLogger(serverId, deployment.logPath);
 
 	try {
 		let command = "set -e;";
@@ -375,15 +374,7 @@ export const rebuildApplication = async ({
 		description: descriptionLog,
 	});
 
-	const appendToLogRebuild = async (msg: string) => {
-		const encoded = encodeBase64(`${msg}\n`);
-		const logCmd = `echo "${encoded}" | base64 -d >> "${deployment.logPath}"`;
-		if (serverId) {
-			await execAsyncRemote(serverId, logCmd);
-		} else {
-			await execAsync(logCmd);
-		}
-	};
+	const appendToLogRebuild = deploymentLogger(serverId, deployment.logPath);
 
 	try {
 		if (application.deploymentTarget === "aws_static") {

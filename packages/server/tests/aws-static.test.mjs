@@ -47,6 +47,7 @@ class Client {
 							(rolledBack ? "ROLLBACK_COMPLETE" : "CREATE_COMPLETE"),
 						Tags: [{ Key: "DokployDeployment", Value: stackOwner }],
 						StackId: "unique-id",
+						StackName: site.cfStackName,
 						Outputs: [],
 					},
 				],
@@ -80,13 +81,37 @@ class Client {
 		if (name === "ChangeResourceRecordSetsCommand")
 			assert.equal(command.input.ChangeBatch.Changes[0].Action, "CREATE");
 		if (name === "ListObjectsV2Command")
-			return { Contents: [{ Key: "old.html" }] };
+			return { Contents: [{ Key: "old.html" }, { Key: "manual.html" }] };
+		if (name === "HeadObjectCommand")
+			return {
+				Metadata:
+					command.input.Key === "old.html"
+						? { dokploy: site.awsDeploymentId }
+						: {},
+			};
+		if (name === "DeleteObjectsCommand")
+			assert.deepEqual(command.input.Delete.Objects, [{ Key: "old.html" }]);
 		return {};
 	}
 }
 const find = async () => ({ ...site });
+let locked = false;
 const mocks = {
+	applications: {},
 	db: {
+		transaction: async (fn) => {
+			if (locked) throw Error("already locked");
+			locked = true;
+			try {
+				return await fn({
+					select: () => ({
+						from: () => ({ where: () => ({ for: () => [site] }) }),
+					}),
+				});
+			} finally {
+				locked = false;
+			}
+		},
 		query: { awsDeployments: { findFirst: find } },
 		update: () => ({
 			set: (data) => ({
@@ -163,6 +188,7 @@ const commands = [
 	"ListResourceRecordSets",
 	"DeleteObjects",
 	"ListObjectsV2",
+	"HeadObject",
 ];
 globalThis.awsFixture = mocks;
 const source =
@@ -264,6 +290,8 @@ test("successful replacement precedes stale deletion", async () => {
 	assert.deepEqual(calls, [
 		"ListObjectsV2Command",
 		"upload",
+		"HeadObjectCommand",
+		"HeadObjectCommand",
 		"DeleteObjectsCommand",
 	]);
 });
@@ -274,7 +302,7 @@ test("an errored deployment retries the failed initial stack before S3", async (
 		cfStackName: "dokploy-example-abc123",
 		cfStackId: "unique-id",
 	});
-	await service.deployStaticToAWS("site", "example", dir, () => {});
+	await service.deployStaticToAWS({ ...site }, "example", dir, () => {});
 	assert.deepEqual(calls.slice(0, 7), [
 		"DescribeStacksCommand",
 		"DeleteStackCommand",
@@ -473,4 +501,110 @@ test("scanner uses remote config, distinguishes SSR, and reports missing clones"
 			output === "export" ? "aws_static" : "server",
 		);
 	}
+});
+test("incomplete outputs cannot prune the previous release", async () => {
+	const partial = mkdtempSync(path.join(dir, "partial-"));
+	try {
+		writeFileSync(path.join(partial, "asset.js"), "");
+		calls.length = 0;
+		await assert.rejects(
+			service.syncStaticFilesWithS3(site, partial, () => {}),
+			/index.html/,
+		);
+		assert.deepEqual(calls, []);
+	} finally {
+		rmSync(partial, { recursive: true });
+	}
+});
+test("publishing rejects stale settings and overlapping deployments", async () => {
+	calls.length = 0;
+	await assert.rejects(
+		service.deployStaticToAWS(
+			{ ...site, updatedAt: new Date(0) },
+			"site",
+			dir,
+			() => {},
+		),
+		/settings changed/,
+	);
+	assert.deepEqual(calls, []);
+	let checked = false;
+	await service.deployStaticToAWS({ ...site }, "site", dir, async () => {
+		if (!checked) {
+			checked = true;
+			await assert.rejects(
+				service.deployStaticToAWS({ ...site }, "site", dir, () => {}),
+				/already locked/,
+			);
+		}
+	});
+	assert.ok(checked);
+});
+test("stack creation can recover the missing ARN by matching persisted name and owner", async () => {
+	site.cfStackId = null;
+	stackStatus = "CREATE_COMPLETE";
+	try {
+		await service.provisionAWSInfrastructure(
+			site.awsDeploymentId,
+			"site",
+			() => {},
+		);
+		assert.equal(site.cfStackId, "unique-id");
+	} finally {
+		stackStatus = undefined;
+	}
+	await assert.rejects(service.removeAwsDeployment(site.awsDeploymentId));
+});
+test("framework detection takes precedence over generic tooling", async () => {
+	const project = mkdtempSync(path.join(dir, "repo-"));
+	try {
+		const write = (file, data) =>
+			writeFileSync(path.join(project, file), JSON.stringify(data));
+		write("package.json", {
+			dependencies: { "@sveltejs/kit": "2", vite: "5" },
+		});
+		assert.equal(
+			(await scanRepository(project)).recommendedDeploymentTarget,
+			"server",
+		);
+		write("package.json", {
+			name: "@org/site",
+			dependencies: { "@angular/core": "19" },
+		});
+		write("angular.json", {
+			projects: {
+				web: {
+					architect: {
+						build: {
+							builder: "@angular/build:application",
+							options: { outputPath: "dist/custom" },
+						},
+					},
+				},
+			},
+		});
+		assert.equal(
+			(await scanRepository(project)).recommendedPublishDirectory,
+			"dist/custom/browser",
+		);
+		write("Gemfile", "");
+		write("_config.yml", "");
+		assert.equal((await scanRepository(project)).detectedType, "jekyll");
+	} finally {
+		rmSync(project, { recursive: true });
+	}
+});
+test("dependency installation is offline and build excludes repository metadata", () => {
+	assert.match(
+		build.staticRecipe("npm run build", "dist"),
+		/RUN --network=none .*npm install --offline/,
+	);
+	assert.match(
+		build.staticRecipe("bundle exec jekyll build", "_site"),
+		/RUN --network=none bundle install --local/,
+	);
+	assert.match(
+		build.staticRecipe("", "."),
+		/--exclude=.gitignore .*--exclude=README/,
+	);
 });

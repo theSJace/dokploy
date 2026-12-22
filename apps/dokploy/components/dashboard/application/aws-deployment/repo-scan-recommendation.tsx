@@ -1,5 +1,6 @@
 "use client";
 
+import type { ScanResult } from "@dokploy/server";
 import {
 	AlertCircle,
 	CheckCircle2,
@@ -14,7 +15,6 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -25,7 +25,6 @@ import {
 	CardTitle,
 } from "@/components/ui/card";
 import { api } from "@/utils/api";
-import type { ScanResult } from "@dokploy/server";
 
 interface Props {
 	applicationId: string;
@@ -64,7 +63,9 @@ export const RepoScanRecommendation = ({ applicationId, onApply }: Props) => {
 			})
 			.catch((err) => {
 				const message =
-					err?.message?.includes("ENOENT") || err?.message?.includes("no such")
+					err?.message?.includes("not been cloned") ||
+					err?.message?.includes("ENOENT") ||
+					err?.message?.includes("no such")
 						? "Repository has not been cloned yet. Deploy once to allow scanning."
 						: "Error scanning repository";
 				toast.error(message);
@@ -128,8 +129,12 @@ export const RepoScanRecommendation = ({ applicationId, onApply }: Props) => {
 						<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
 							<RecommendationItem
 								label="Deployment Target"
-								icon={deploymentTargetIcon[scanResult.recommendedDeploymentTarget]}
-								value={deploymentTargetLabel[scanResult.recommendedDeploymentTarget]}
+								icon={
+									deploymentTargetIcon[scanResult.recommendedDeploymentTarget]
+								}
+								value={
+									deploymentTargetLabel[scanResult.recommendedDeploymentTarget]
+								}
 							/>
 							<RecommendationItem
 								label="Build Type"
@@ -139,7 +144,9 @@ export const RepoScanRecommendation = ({ applicationId, onApply }: Props) => {
 							{scanResult.recommendedBuildCommand && (
 								<RecommendationItem
 									label="Build Command"
-									icon={<ChevronRight className="h-4 w-4 text-muted-foreground" />}
+									icon={
+										<ChevronRight className="h-4 w-4 text-muted-foreground" />
+									}
 									value={scanResult.recommendedBuildCommand}
 									mono
 								/>
@@ -147,7 +154,9 @@ export const RepoScanRecommendation = ({ applicationId, onApply }: Props) => {
 							{scanResult.recommendedPublishDirectory && (
 								<RecommendationItem
 									label="Publish Directory"
-									icon={<ChevronRight className="h-4 w-4 text-muted-foreground" />}
+									icon={
+										<ChevronRight className="h-4 w-4 text-muted-foreground" />
+									}
 									value={scanResult.recommendedPublishDirectory}
 									mono
 								/>
@@ -202,7 +211,9 @@ const RecommendationItem = ({
 		<span className="mt-0.5 shrink-0">{icon}</span>
 		<div>
 			<p className="text-xs text-muted-foreground">{label}</p>
-			<p className={`text-xs font-medium ${mono ? "font-mono" : ""}`}>{value}</p>
+			<p className={`text-xs font-medium ${mono ? "font-mono" : ""}`}>
+				{value}
+			</p>
 		</div>
 	</div>
 );

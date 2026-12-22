@@ -7,9 +7,10 @@
  *   - Publish directory (dist, build, out, public, etc.)
  *   - Build command (e.g. "npm run build")
  */
-import type { SFTPWrapper, FileEntryWithStats } from "ssh2";
+
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import type { FileEntryWithStats, SFTPWrapper } from "ssh2";
 
 export type DetectedProjectType =
 	| "static_html" // Pure HTML/CSS/JS, no build needed
@@ -186,6 +187,18 @@ export const scanRepository = async (
 		};
 	}
 
+	if (fileNames.includes("_config.yml") || fileNames.includes("_config.yaml")) {
+		signals.push("Found _config.yml (Jekyll)");
+		return {
+			detectedType: "jekyll",
+			recommendedBuildType: "nixpacks",
+			recommendedDeploymentTarget: "aws_static",
+			recommendedBuildCommand: "bundle exec jekyll build",
+			recommendedPublishDirectory: "_site",
+			confidence: "high",
+			signals,
+		};
+	}
 	if (fileNames.includes("Gemfile")) {
 		signals.push("Found Gemfile (Ruby)");
 		return {
@@ -255,19 +268,6 @@ export const scanRepository = async (
 				signals,
 			};
 		}
-	}
-
-	if (fileNames.includes("_config.yml") || fileNames.includes("_config.yaml")) {
-		signals.push("Found _config.yml (Jekyll)");
-		return {
-			detectedType: "jekyll",
-			recommendedBuildType: "nixpacks",
-			recommendedDeploymentTarget: "aws_static",
-			recommendedBuildCommand: "bundle exec jekyll build",
-			recommendedPublishDirectory: "_site",
-			confidence: "high",
-			signals,
-		};
 	}
 
 	// Pure static HTML (no package.json, has index.html)
@@ -363,24 +363,6 @@ export const scanRepository = async (
 			recommendedDeploymentTarget: "server",
 			recommendedBuildCommand: null,
 			recommendedPublishDirectory: null,
-			confidence: "high",
-			signals,
-		};
-	}
-
-	// Vite (React/Vue/Svelte/vanilla via Vite)
-	if (
-		deps["vite"] ||
-		deps["@vitejs/plugin-react"] ||
-		deps["@vitejs/plugin-vue"]
-	) {
-		signals.push("Found Vite");
-		return {
-			detectedType: "vite",
-			recommendedBuildType: "nixpacks",
-			recommendedDeploymentTarget: "aws_static",
-			recommendedBuildCommand: "npm run build",
-			recommendedPublishDirectory: "dist",
 			confidence: "high",
 			signals,
 		};
@@ -489,13 +471,45 @@ export const scanRepository = async (
 	// Angular
 	if (deps["@angular/core"]) {
 		signals.push("Found Angular");
-		const projectName = pkg?.name || "app";
+		const workspace = await readJsonFile(
+			path.join(repoPath, "angular.json"),
+			remote,
+		);
+		const projects = workspace?.projects ?? {};
+		const names = Object.keys(projects);
+		const project =
+			workspace?.defaultProject ?? (names.length === 1 ? names[0] : null);
+		const definition = projects[project];
+		const target = (definition?.architect ?? definition?.targets)?.build;
+		const options = {
+			...target?.options,
+			...target?.configurations?.production,
+		};
+		const out = options.outputPath;
+		const base =
+			typeof out === "string"
+				? out
+				: (out?.base ?? (project ? "dist/" + project : null));
+		const browser = target?.builder?.endsWith(":application")
+			? (out?.browser ?? "browser")
+			: "";
+		const output =
+			typeof base === "string" && typeof browser === "string"
+				? path.posix.join(base, browser)
+				: "";
+		const valid =
+			!!target &&
+			!!output &&
+			/^[a-zA-Z0-9_][a-zA-Z0-9_./-]*$/.test(output) &&
+			!output.split("/").includes("..") &&
+			!options.ssr &&
+			!options.server;
 		return {
 			detectedType: "angular",
 			recommendedBuildType: "nixpacks",
-			recommendedDeploymentTarget: "aws_static",
-			recommendedBuildCommand: `npm run build -- --configuration production`,
-			recommendedPublishDirectory: `dist/${projectName}`,
+			recommendedDeploymentTarget: valid ? "aws_static" : "server",
+			recommendedBuildCommand: "npm run build -- --configuration production",
+			recommendedPublishDirectory: valid ? output : null,
 			confidence: "medium",
 			signals,
 		};
@@ -516,6 +530,24 @@ export const scanRepository = async (
 	}
 
 	// -------------------------------------------------------------------------
+	// Vite (React/Vue/Svelte/vanilla via Vite)
+	if (
+		deps["vite"] ||
+		deps["@vitejs/plugin-react"] ||
+		deps["@vitejs/plugin-vue"]
+	) {
+		signals.push("Found Vite");
+		return {
+			detectedType: "vite",
+			recommendedBuildType: "nixpacks",
+			recommendedDeploymentTarget: "aws_static",
+			recommendedBuildCommand: "npm run build",
+			recommendedPublishDirectory: "dist",
+			confidence: "high",
+			signals,
+		};
+	}
+
 	// Generic Node.js: has a build script but unknown framework
 	// -------------------------------------------------------------------------
 	if (hasBuildScript) {
