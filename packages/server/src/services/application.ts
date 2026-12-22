@@ -1,4 +1,5 @@
-import { docker } from "@dokploy/server/constants";
+import path from "node:path";
+import { docker, paths } from "@dokploy/server/constants";
 import { db } from "@dokploy/server/db";
 import {
 	type apiCreateApplication,
@@ -10,12 +11,14 @@ import {
 	getBuildCommand,
 	mechanizeDockerContainer,
 } from "@dokploy/server/utils/builders";
+import { getBuildAppDirectory } from "@dokploy/server/utils/filesystem/directory";
 import { sendBuildErrorNotifications } from "@dokploy/server/utils/notifications/build-error";
 import { sendBuildSuccessNotifications } from "@dokploy/server/utils/notifications/build-success";
 import {
 	ExecError,
 	execAsync,
 	execAsyncRemote,
+	withServerSftp,
 } from "@dokploy/server/utils/process/execAsync";
 import { cloneBitbucketRepository } from "@dokploy/server/utils/providers/bitbucket";
 import { buildRemoteDocker } from "@dokploy/server/utils/providers/docker";
@@ -26,11 +29,9 @@ import {
 import { cloneGiteaRepository } from "@dokploy/server/utils/providers/gitea";
 import { cloneGithubRepository } from "@dokploy/server/utils/providers/github";
 import { cloneGitlabRepository } from "@dokploy/server/utils/providers/gitlab";
-import { getBuildAppDirectory } from "@dokploy/server/utils/filesystem/directory";
 import { createTraefikConfig } from "@dokploy/server/utils/traefik/application";
 import { TRPCError } from "@trpc/server";
 import { eq } from "drizzle-orm";
-import path from "node:path";
 import type { z } from "zod";
 import { encodeBase64 } from "../utils/docker/utils";
 import { getDokployUrl } from "./admin";
@@ -57,6 +58,7 @@ import {
 	updatePreviewDeployment,
 } from "./preview-deployment";
 import { validUniqueServerAppName } from "./project";
+import { downloadOutput, withStaticOutput } from "./static-build";
 export type Application = typeof applications.$inferSelect;
 
 export const createApplication = async (
@@ -171,6 +173,41 @@ export const updateApplicationStatus = async (
 	return application;
 };
 
+async function publishStatic(
+	application: Awaited<ReturnType<typeof findApplicationById>>,
+	log: string,
+	append: (msg: string) => Promise<void>,
+) {
+	const serverId = application.buildServerId || application.serverId;
+	const config = await findAwsDeploymentByApplicationId(
+		application.applicationId,
+	);
+	if (!config) throw new Error("AWS deployment configuration missing");
+	await withStaticOutput({
+		root: path.join(
+			paths(!!serverId).APPLICATIONS_PATH,
+			application.appName,
+			"code",
+		),
+		code: getBuildAppDirectory({ ...application, buildType: "nixpacks" }),
+		command: config.buildCommand ?? "",
+		directory: config.publishDirectory || "dist",
+		log,
+		run: (cmd) => (serverId ? execAsyncRemote(serverId, cmd) : execAsync(cmd)),
+		download: serverId
+			? (from, to) =>
+					withServerSftp(serverId, (sftp) => downloadOutput(sftp, from, to))
+			: undefined,
+		publish: (dir) =>
+			deployStaticToAWS(
+				application.applicationId,
+				application.appName,
+				dir,
+				append,
+			),
+	});
+}
+
 export const deployApplication = async ({
 	applicationId,
 	titleLog = "Manual deployment",
@@ -230,25 +267,6 @@ export const deployApplication = async ({
 		}
 
 		if (application.deploymentTarget === "aws_static") {
-			// ── AWS Static Deployment path ──────────────────────────────────────
-			// Look up the AWS config for build command and publish directory
-			const awsConfig = await findAwsDeploymentByApplicationId(applicationId);
-			const buildCmd = awsConfig?.buildCommand;
-			const publishDir = awsConfig?.publishDirectory || "dist";
-
-			// Get the code directory (where the repo is cloned)
-			const codeDir = getBuildAppDirectory({
-				...application,
-				// getBuildAppDirectory uses buildType to determine path; for AWS
-				// static we always want the directory (not the Dockerfile path)
-				buildType: "nixpacks",
-			});
-
-			// Run the user-specified build command (e.g. npm install && npm run build)
-			if (buildCmd) {
-				command += `cd "${codeDir}" && npm install --include=dev && ${buildCmd};`;
-			}
-
 			const commandWithLog = `(${command}) >> ${deployment.logPath} 2>&1`;
 			if (serverId) {
 				await execAsyncRemote(serverId, commandWithLog);
@@ -256,14 +274,7 @@ export const deployApplication = async ({
 				await execAsync(commandWithLog);
 			}
 
-			// Upload to S3 + CloudFront + Route 53 (auto-provisions on first deploy)
-			const localPublishDir = path.join(codeDir, publishDir);
-			await deployStaticToAWS(
-				applicationId,
-				application.appName,
-				localPublishDir,
-				appendToLog,
-			);
+			await publishStatic(application, deployment.logPath, appendToLog);
 		} else {
 			// ── Standard Docker/Server deployment path ──────────────────────────
 			command += await getBuildCommand(application);
@@ -370,33 +381,7 @@ export const rebuildApplication = async ({
 
 	try {
 		if (application.deploymentTarget === "aws_static") {
-			// ── AWS Static Rebuild: re-upload current files from disk ────────────
-			const awsConfig = await findAwsDeploymentByApplicationId(applicationId);
-			const publishDir = awsConfig?.publishDirectory || "dist";
-			const codeDir = getBuildAppDirectory({
-				...application,
-				buildType: "nixpacks",
-			});
-			const localPublishDir = path.join(codeDir, publishDir);
-
-			const buildCmd = awsConfig?.buildCommand;
-			if (buildCmd) {
-				// Re-run build before re-uploading
-				const command = `set -e; cd "${codeDir}" && ${buildCmd}`;
-				const commandWithLog = `(${command}) >> ${deployment.logPath} 2>&1`;
-				if (serverId) {
-					await execAsyncRemote(serverId, commandWithLog);
-				} else {
-					await execAsync(commandWithLog);
-				}
-			}
-
-			await deployStaticToAWS(
-				applicationId,
-				application.appName,
-				localPublishDir,
-				appendToLogRebuild,
-			);
+			await publishStatic(application, deployment.logPath, appendToLogRebuild);
 		} else {
 			// ── Standard Docker rebuild ──────────────────────────────────────────
 			let command = "set -e;";

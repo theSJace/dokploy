@@ -81,22 +81,6 @@ export const apiCreateAwsDeployment = createSchema
 		s3BucketName: z.string().optional(),
 	});
 
-export const apiUpdateAwsDeployment = createSchema
-	.pick({
-		awsDeploymentId: true,
-		awsAccessKeyId: true,
-		awsSecretAccessKey: true,
-		awsRegion: true,
-		subdomain: true,
-		parentDomain: true,
-		buildCommand: true,
-		publishDirectory: true,
-	})
-	.extend({
-		awsDeploymentId: z.string().min(1),
-		s3BucketName: z.string().optional(),
-	});
-
 export const apiFindAwsDeployment = z.object({
 	applicationId: z.string().min(1),
 });

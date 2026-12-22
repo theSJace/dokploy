@@ -7,8 +7,7 @@
  *
  * Infrastructure lifecycle:
  *   provision  → synthesize CDK stack → deploy CloudFormation → create Route 53 record
- *   deploy     → sync files to S3 (delete stale + upload) → invalidate CloudFront cache
- *   teardown   → delete CloudFormation stack (preserves S3 bucket per RemovalPolicy.RETAIN)
+ *   deploy     → sync files to S3 (upload + delete stale) → invalidate CloudFront cache
  */
 import { createReadStream } from "node:fs";
 import { readdir } from "node:fs/promises";
@@ -18,8 +17,10 @@ import {
 	CreateStackCommand,
 	DeleteStackCommand,
 	DescribeStacksCommand,
-	UpdateStackCommand,
 	type Output,
+	type Stack,
+	UpdateStackCommand,
+	waitUntilStackDeleteComplete,
 } from "@aws-sdk/client-cloudformation";
 import {
 	CloudFrontClient,
@@ -213,17 +214,38 @@ async function deployCloudFormationStack(
 	const cfn = makeCFn(config);
 
 	// Check whether the stack already exists
-	let stackExists = false;
+	let stack: Stack | undefined;
 	try {
 		const { Stacks } = await cfn.send(
 			new DescribeStacksCommand({ StackName: stackName }),
 		);
-		stackExists = !!Stacks?.length;
-	} catch {
-		// DescribeStacks throws when the stack does not exist
+		stack = Stacks?.[0];
+	} catch (error) {
+		if (
+			!(
+				error instanceof Error &&
+				error.name === "ValidationError" &&
+				error.message.includes("does not exist")
+			)
+		)
+			throw error;
 	}
 
-	if (stackExists) {
+	// A failed initial create cannot be updated. Never remove a working stack
+	// or a stack whose identity has changed since DescribeStacks.
+	if (stack?.StackStatus === "ROLLBACK_COMPLETE") {
+		if (!stack.StackId || stackName !== config.cfStackName)
+			throw new Error("Cannot verify failed stack identity");
+		const target = { StackName: stack.StackId };
+		await cfn.send(new DeleteStackCommand(target));
+		await waitUntilStackDeleteComplete(
+			{ client: cfn, maxWaitTime: 900 },
+			target,
+		);
+		stack = undefined;
+	}
+
+	if (stack) {
 		logFn("[AWS] Updating existing CloudFormation stack…");
 		try {
 			await cfn.send(
@@ -265,23 +287,6 @@ async function deployCloudFormationStack(
 	return Stacks?.[0]?.Outputs ?? [];
 }
 
-/**
- * Delete a CloudFormation stack.
- * The S3 bucket is NOT deleted because it has RemovalPolicy.RETAIN in the
- * CDK stack — user data is preserved.
- */
-export const teardownCloudFormationStack = async (
-	config: AwsDeployment,
-	logFn: (msg: string) => void = console.log,
-): Promise<void> => {
-	if (!config.cfStackName) return;
-	const cfn = makeCFn(config);
-	logFn(`[AWS] Deleting CloudFormation stack ${config.cfStackName}…`);
-	await cfn.send(new DeleteStackCommand({ StackName: config.cfStackName }));
-	await waitForStack(cfn, config.cfStackName, logFn);
-	logFn("[AWS] CloudFormation stack deleted");
-};
-
 // ---------------------------------------------------------------------------
 // Route 53 – automatic subdomain creation (direct SDK)
 // ---------------------------------------------------------------------------
@@ -307,7 +312,7 @@ export const provisionRoute53Subdomain = async (
 		for (let i = 1; i < parts.length - 1; i++) {
 			const candidate = parts.slice(i).join(".");
 			const { HostedZones } = await r53.send(
-				new ListHostedZonesCommand({ MaxItems: "100" }),
+				new ListHostedZonesCommand({ MaxItems: 100 }),
 			);
 			const match = (HostedZones ?? []).find(
 				(z) => z.Name === `${candidate}.` || z.Name === candidate,
@@ -385,28 +390,37 @@ export const provisionAWSInfrastructure = async (
 		// CloudFormation stack name must start with a letter, max 128 chars
 		const stackName = config.cfStackName ?? `dokploy-${safeApp}-${shortId}`;
 		// S3 bucket name: globally unique, same derivation
-		const bucketName =
-			config.s3BucketName ?? `dokploy-${safeApp}-${shortId}`;
+		const bucketName = config.s3BucketName ?? `dokploy-${safeApp}-${shortId}`;
 
-		// Persist derived names immediately so retries are idempotent
-		await updateAwsDeployment(awsDeploymentId, { cfStackName: stackName, s3BucketName: bucketName });
+		// Remember the stack for recovery. Persist the generated bucket only after success.
+		await updateAwsDeployment(awsDeploymentId, { cfStackName: stackName });
 
 		// Resolve effective subdomain (explicit > auto-generated > none)
 		let effectiveSubdomain = config.subdomain ?? null;
 		if (!effectiveSubdomain && config.parentDomain) {
 			effectiveSubdomain = `${safeApp}.${config.parentDomain}`;
-			await updateAwsDeployment(awsDeploymentId, { subdomain: effectiveSubdomain });
+			await updateAwsDeployment(awsDeploymentId, {
+				subdomain: effectiveSubdomain,
+			});
 			logFn(`[AWS] Auto-generated subdomain: ${effectiveSubdomain}`);
 		}
 
 		// ── Step 1: CDK synthesis (in-process, no CLI required) ───────────────
 		logFn("[AWS] Synthesizing CDK stack → CloudFormation template…");
-		const templateBody = synthesizeStaticSiteTemplate({ stackName, bucketName });
+		const templateBody = synthesizeStaticSiteTemplate({
+			stackName,
+			bucketName,
+		});
 		logFn("[AWS] Synthesis complete");
 
 		// ── Step 2: Deploy via CloudFormation ─────────────────────────────────
 		logFn("[AWS] Deploying CloudFormation stack (S3 + CloudFront)…");
-		const outputs = await deployCloudFormationStack(config, stackName, templateBody, logFn);
+		const outputs = await deployCloudFormationStack(
+			config,
+			stackName,
+			templateBody,
+			logFn,
+		);
 
 		// ── Step 3: Read stack outputs ────────────────────────────────────────
 		const out = Object.fromEntries(
@@ -422,7 +436,9 @@ export const provisionAWSInfrastructure = async (
 		});
 
 		const cloudfrontDomain = out["CloudFrontDomain"] ?? null;
-		logFn(`[AWS] Stack deployed — CloudFront: ${cloudfrontDomain ?? "(pending)"}`);
+		logFn(
+			`[AWS] Stack deployed — CloudFront: ${cloudfrontDomain ?? "(pending)"}`,
+		);
 
 		// ── Step 4: Route 53 (direct SDK, needs runtime zone discovery) ───────
 		if (effectiveSubdomain && cloudfrontDomain) {
@@ -432,11 +448,18 @@ export const provisionAWSInfrastructure = async (
 				effectiveSubdomain,
 				cloudfrontDomain,
 			);
-			await updateAwsDeployment(awsDeploymentId, { route53HostedZoneId: hostedZoneId });
-			logFn(`[AWS] ${effectiveSubdomain} → ${cloudfrontDomain} (DNS active in ~60s)`);
+			await updateAwsDeployment(awsDeploymentId, {
+				route53HostedZoneId: hostedZoneId,
+			});
+			logFn(
+				`[AWS] ${effectiveSubdomain} → ${cloudfrontDomain} (DNS active in ~60s)`,
+			);
 		}
 
-		await updateAwsDeployment(awsDeploymentId, { status: "active" });
+		await updateAwsDeployment(awsDeploymentId, {
+			status: "active",
+			provisioningLog: null,
+		});
 		logFn("[AWS] Infrastructure provisioning complete ✓");
 	} catch (err: any) {
 		const message = err?.message ?? String(err);
@@ -460,19 +483,16 @@ async function collectFiles(dir: string): Promise<string[]> {
 		const full = path.join(dir, entry.name);
 		if (entry.isDirectory()) {
 			results.push(...(await collectFiles(full)));
-		} else {
+		} else if (entry.isFile()) {
 			results.push(full);
+		} else {
+			throw new Error("Unsupported static output entry");
 		}
 	}
 	return results;
 }
 
-/**
- * Sync local build output to S3:
- *   1. List all existing S3 keys
- *   2. Delete keys that are no longer in the local build output
- *   3. Upload all local files (adds new, overwrites changed)
- */
+/** Upload replacements before pruning obsolete assets. */
 export const syncStaticFilesWithS3 = async (
 	config: AwsDeployment,
 	localDir: string,
@@ -484,7 +504,15 @@ export const syncStaticFilesWithS3 = async (
 		throw new Error("S3 bucket name not configured — run provisioning first");
 	}
 
-	// ── Step 1: List all existing S3 keys (paginated) ─────────────────────
+	// ── Step 1: Collect local file keys ───────────────────────────────────
+	const localFiles = await collectFiles(localDir);
+	const localKeys = new Set(
+		localFiles.map((f) => path.relative(localDir, f).replace(/\\/g, "/")),
+	);
+
+	if (!localFiles.length)
+		throw new Error("Refusing to publish an empty directory");
+	// ── Step 2: List all existing S3 keys (paginated) ─────────────────────
 	const existingKeys = new Set<string>();
 	let continuationToken: string | undefined;
 	do {
@@ -500,35 +528,9 @@ export const syncStaticFilesWithS3 = async (
 		continuationToken = res.NextContinuationToken;
 	} while (continuationToken);
 
-	// ── Step 2: Collect local file keys ───────────────────────────────────
-	const localFiles = await collectFiles(localDir);
-	const localKeys = new Set(
-		localFiles.map((f) => path.relative(localDir, f).replace(/\\/g, "/")),
-	);
-
-	// ── Step 3: Delete stale keys (in S3 but not in local build) ──────────
-	const staleKeys = [...existingKeys].filter((k) => !localKeys.has(k));
-	if (staleKeys.length > 0) {
-		logFn(`[AWS] Removing ${staleKeys.length} stale file(s) from s3://${bucketName}…`);
-		// DeleteObjects accepts max 1000 keys per request
-		for (let i = 0; i < staleKeys.length; i += 1000) {
-			const batch = staleKeys.slice(i, i + 1000);
-			await s3.send(
-				new DeleteObjectsCommand({
-					Bucket: bucketName,
-					Delete: {
-						Objects: batch.map((Key) => ({ Key })),
-						Quiet: true,
-					},
-				}),
-			);
-		}
-		logFn(`[AWS] Removed ${staleKeys.length} stale file(s)`);
-	}
-
-	// ── Step 4: Upload all local files ────────────────────────────────────
+	// ── Step 3: Upload all local files ────────────────────────────────────
 	logFn(`[AWS] Uploading ${localFiles.length} files to s3://${bucketName}…`);
-	await Promise.all(
+	const uploads = await Promise.allSettled(
 		localFiles.map(async (filePath) => {
 			const key = path.relative(localDir, filePath).replace(/\\/g, "/");
 			const contentType = mime.lookup(filePath) || "application/octet-stream";
@@ -546,7 +548,35 @@ export const syncStaticFilesWithS3 = async (
 		}),
 	);
 
-	logFn(`[AWS] Sync complete — ${localFiles.length} uploaded, ${staleKeys.length} removed`);
+	for (const result of uploads)
+		if (result.status === "rejected") throw result.reason;
+	// ── Step 4: Delete stale keys (in S3 but not in local build) ──────────
+	const staleKeys = [...existingKeys].filter((k) => !localKeys.has(k));
+	if (staleKeys.length > 0) {
+		logFn(
+			`[AWS] Removing ${staleKeys.length} stale file(s) from s3://${bucketName}…`,
+		);
+		// DeleteObjects accepts max 1000 keys per request
+		for (let i = 0; i < staleKeys.length; i += 1000) {
+			const batch = staleKeys.slice(i, i + 1000);
+			const deletion = await s3.send(
+				new DeleteObjectsCommand({
+					Bucket: bucketName,
+					Delete: {
+						Objects: batch.map((Key) => ({ Key })),
+						Quiet: true,
+					},
+				}),
+			);
+			if (deletion.Errors?.length)
+				throw new Error("S3 failed to remove stale files");
+		}
+		logFn(`[AWS] Removed ${staleKeys.length} stale file(s)`);
+	}
+
+	logFn(
+		`[AWS] Sync complete — ${localFiles.length} uploaded, ${staleKeys.length} removed`,
+	);
 };
 
 /** Invalidate the CloudFront cache for all paths. */
@@ -576,7 +606,7 @@ export const invalidateCloudFrontCache = async (
 /**
  * Full deploy cycle for an AWS static site:
  *   1. Ensure infrastructure is provisioned (CDK → CloudFormation → Route 53)
- *   2. Sync static files: delete stale S3 objects, upload new/changed files
+ *   2. Sync static files: upload new/changed files, then remove stale objects
  *   3. Invalidate CloudFront cache
  */
 export const deployStaticToAWS = async (
@@ -594,11 +624,15 @@ export const deployStaticToAWS = async (
 	}
 
 	// Auto-provision if not yet done
-	if (config.status === "pending" || !config.s3BucketName) {
+	if (config.status === "provisioning")
+		throw new Error("AWS provisioning in progress");
+	if (config.status !== "active" || !config.s3BucketName) {
 		await provisionAWSInfrastructure(config.awsDeploymentId, appName, logFn);
 		config = await findAwsDeploymentById(config.awsDeploymentId);
 	}
 
+	if (config.status !== "active")
+		throw new Error("AWS provisioning incomplete");
 	await syncStaticFilesWithS3(config, localPublishDir, logFn);
 	await invalidateCloudFrontCache(config, logFn);
 

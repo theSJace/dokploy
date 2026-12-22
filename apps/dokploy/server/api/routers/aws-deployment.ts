@@ -1,7 +1,6 @@
+import path from "node:path";
 import {
-	apiCreateAwsDeployment,
-	apiFindAwsDeployment,
-	apiRemoveAwsDeployment,
+	checkServiceAccess,
 	createAwsDeployment,
 	findApplicationById,
 	findAwsDeploymentByApplicationId,
@@ -13,13 +12,17 @@ import {
 	updateAwsDeployment,
 } from "@dokploy/server";
 import { TRPCError } from "@trpc/server";
-import path from "node:path";
 import { z } from "zod";
 import {
 	adminProcedure,
 	createTRPCRouter,
 	protectedProcedure,
 } from "@/server/api/trpc";
+import {
+	apiCreateAwsDeployment,
+	apiFindAwsDeployment,
+	apiRemoveAwsDeployment,
+} from "@/server/db/schema";
 
 export const awsDeploymentRouter = createTRPCRouter({
 	/**
@@ -43,9 +46,11 @@ export const awsDeploymentRouter = createTRPCRouter({
 			}
 
 			// Upsert: if a config already exists, update it; otherwise create
-			const existing = await findAwsDeploymentByApplicationId(input.applicationId);
+			const existing = await findAwsDeploymentByApplicationId(
+				input.applicationId,
+			);
 			if (existing) {
-				return await updateAwsDeployment(existing.awsDeploymentId, {
+				await updateAwsDeployment(existing.awsDeploymentId, {
 					awsAccessKeyId: input.awsAccessKeyId,
 					awsSecretAccessKey: input.awsSecretAccessKey,
 					awsRegion: input.awsRegion,
@@ -61,9 +66,10 @@ export const awsDeploymentRouter = createTRPCRouter({
 					cloudfrontDomainName: null,
 					route53HostedZoneId: null,
 				});
+				return;
 			}
 
-			return await createAwsDeployment({
+			await createAwsDeployment({
 				applicationId: input.applicationId,
 				awsAccessKeyId: input.awsAccessKeyId,
 				awsSecretAccessKey: input.awsSecretAccessKey,
@@ -90,7 +96,32 @@ export const awsDeploymentRouter = createTRPCRouter({
 			) {
 				throw new TRPCError({ code: "UNAUTHORIZED", message: "Unauthorised" });
 			}
-			return await findAwsDeploymentByApplicationId(input.applicationId);
+			if (ctx.user.role === "member") {
+				await checkServiceAccess(
+					ctx.user.id,
+					input.applicationId,
+					ctx.session.activeOrganizationId,
+					"access",
+				);
+			}
+			const config = await findAwsDeploymentByApplicationId(
+				input.applicationId,
+			);
+			if (!config) return null;
+			return {
+				status: config.status,
+				awsRegion: config.awsRegion,
+				parentDomain: config.parentDomain,
+				subdomain: config.subdomain,
+				s3BucketName: config.s3BucketName,
+				cloudfrontDistributionId: config.cloudfrontDistributionId,
+				cloudfrontDomainName: config.cloudfrontDomainName,
+				buildCommand:
+					ctx.user.role === "member" ? undefined : config.buildCommand,
+				publishDirectory: config.publishDirectory,
+				provisioningLog:
+					ctx.user.role === "member" ? undefined : config.provisioningLog,
+			};
 		}),
 
 	/**
@@ -108,7 +139,9 @@ export const awsDeploymentRouter = createTRPCRouter({
 				throw new TRPCError({ code: "UNAUTHORIZED", message: "Unauthorised" });
 			}
 
-			const config = await findAwsDeploymentByApplicationId(input.applicationId);
+			const config = await findAwsDeploymentByApplicationId(
+				input.applicationId,
+			);
 			if (!config) {
 				throw new TRPCError({
 					code: "NOT_FOUND",
@@ -141,7 +174,7 @@ export const awsDeploymentRouter = createTRPCRouter({
 			) {
 				throw new TRPCError({ code: "UNAUTHORIZED", message: "Unauthorised" });
 			}
-			return await removeAwsDeployment(input.awsDeploymentId);
+			await removeAwsDeployment(input.awsDeploymentId);
 		}),
 
 	/**
@@ -149,7 +182,7 @@ export const awsDeploymentRouter = createTRPCRouter({
 	 * Requires the application to have been configured with a git source
 	 * and have at least one successful clone on disk.
 	 */
-	scanRepository: protectedProcedure
+	scanRepository: adminProcedure
 		.input(z.object({ applicationId: z.string().min(1) }))
 		.mutation(async ({ input, ctx }) => {
 			const application = await findApplicationById(input.applicationId);
@@ -164,9 +197,10 @@ export const awsDeploymentRouter = createTRPCRouter({
 			const codeDir = getBuildAppDirectory(application);
 			// For non-dockerfile build types, the code dir IS the repo root
 			// For dockerfile, strip the Dockerfile filename
-			const repoRoot = application.buildType === "dockerfile"
-				? path.dirname(codeDir)
-				: codeDir;
+			const repoRoot =
+				application.buildType === "dockerfile"
+					? path.dirname(codeDir)
+					: codeDir;
 
 			try {
 				const result = await scanRepository(repoRoot);

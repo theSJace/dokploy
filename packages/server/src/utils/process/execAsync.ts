@@ -252,3 +252,35 @@ export const execAsyncRemote = async (
 export const sleep = (ms: number) => {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 };
+
+export async function withServerSftp(
+	serverId: string,
+	use: (sftp: import("ssh2").SFTPWrapper) => Promise<void>,
+) {
+	const server = await findServerById(serverId);
+	if (!server.sshKey?.privateKey)
+		throw new Error("No SSH key available for this server");
+	const client = new Client();
+	try {
+		const sftp = await new Promise<import("ssh2").SFTPWrapper>(
+			(resolve, reject) => {
+				client
+					.once("error", reject)
+					.once("ready", () =>
+						client.sftp((err, channel) =>
+							err ? reject(err) : resolve(channel),
+						),
+					)
+					.connect({
+						host: server.ipAddress,
+						port: server.port,
+						username: server.username,
+						privateKey: server.sshKey?.privateKey,
+					});
+			},
+		);
+		await use(sftp);
+	} finally {
+		client.end();
+	}
+}

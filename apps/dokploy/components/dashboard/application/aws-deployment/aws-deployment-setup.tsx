@@ -111,8 +111,8 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 	useEffect(() => {
 		if (existing) {
 			form.reset({
-				awsAccessKeyId: existing.awsAccessKeyId,
-				awsSecretAccessKey: existing.awsSecretAccessKey,
+				awsAccessKeyId: "",
+				awsSecretAccessKey: "",
 				awsRegion: existing.awsRegion,
 				parentDomain: existing.parentDomain ?? "",
 				subdomain: existing.subdomain ?? "",
@@ -131,7 +131,7 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 			awsRegion: values.awsRegion,
 			parentDomain: values.parentDomain || undefined,
 			subdomain: values.subdomain || undefined,
-			buildCommand: values.buildCommand || "npm run build",
+			buildCommand: values.buildCommand?.trim() ?? "",
 			publishDirectory: values.publishDirectory || "dist",
 			s3BucketName: values.s3BucketName || undefined,
 		})
