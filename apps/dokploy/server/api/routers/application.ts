@@ -659,6 +659,11 @@ export const applicationRouter = createTRPCRouter({
 					message: "You are not authorized to update this application",
 				});
 			}
+			if (input.deploymentTarget !== undefined && ctx.user.role === "member")
+				throw new TRPCError({
+					code: "FORBIDDEN",
+					message: "Only administrators may change the deployment target",
+				});
 			const { applicationId, ...rest } = input;
 			const updateApp = await updateApplication(applicationId, {
 				...rest,

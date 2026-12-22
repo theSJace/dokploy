@@ -21,7 +21,7 @@ export const awsDeployments = pgTable("aws_deployment", {
 		.notNull()
 		.unique()
 		.references(() => applications.applicationId, { onDelete: "cascade" }),
-	// AWS credentials
+	// Encrypted AWS credentials
 	awsAccessKeyId: text("awsAccessKeyId").notNull(),
 	awsSecretAccessKey: text("awsSecretAccessKey").notNull(),
 	awsRegion: text("awsRegion").notNull().default("us-east-1"),
@@ -31,6 +31,8 @@ export const awsDeployments = pgTable("aws_deployment", {
 	cloudfrontDistributionId: text("cloudfrontDistributionId"),
 	cloudfrontDomainName: text("cloudfrontDomainName"), // e.g. d123abc.cloudfront.net
 	// CloudFormation (CDK-managed infrastructure)
+	cfStackId: text("cfStackId"),
+	certificateArn: text("certificateArn"),
 	cfStackName: text("cfStackName"), // CloudFormation stack name, e.g. dokploy-myapp-abc123
 	// Route 53 – auto subdomain creation
 	route53HostedZoneId: text("route53HostedZoneId"), // optional; auto-looked-up from subdomain
@@ -72,13 +74,27 @@ export const apiCreateAwsDeployment = createSchema
 		awsAccessKeyId: true,
 		awsSecretAccessKey: true,
 		awsRegion: true,
+		certificateArn: true,
 		subdomain: true,
 		parentDomain: true,
 		buildCommand: true,
 		publishDirectory: true,
 	})
 	.extend({
-		s3BucketName: z.string().optional(),
+		s3BucketName: z
+			.string()
+			.min(3)
+			.max(63)
+			.regex(/^[a-z0-9][a-z0-9-]*[a-z0-9]$/)
+			.optional(),
+		certificateArn: z
+			.string()
+			.regex(/^arn:aws:acm:us-east-1:\d{12}:certificate\/[a-f0-9-]{36}$/)
+			.optional(),
+	})
+	.refine((v) => !(v.subdomain || v.parentDomain) || v.certificateArn, {
+		message: "Custom domains require a matching us-east-1 ACM certificate",
+		path: ["certificateArn"],
 	});
 
 export const apiFindAwsDeployment = z.object({

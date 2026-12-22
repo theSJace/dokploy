@@ -253,9 +253,9 @@ export const sleep = (ms: number) => {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 };
 
-export async function withServerSftp(
+export async function withServerSftp<T>(
 	serverId: string,
-	use: (sftp: import("ssh2").SFTPWrapper) => Promise<void>,
+	use: (sftp: import("ssh2").SFTPWrapper) => Promise<T>,
 ) {
 	const server = await findServerById(serverId);
 	if (!server.sshKey?.privateKey)
@@ -279,7 +279,7 @@ export async function withServerSftp(
 					});
 			},
 		);
-		await use(sftp);
+		return await use(sftp);
 	} finally {
 		client.end();
 	}

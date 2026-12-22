@@ -32,6 +32,7 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { api } from "@/utils/api";
+import { RepoScanRecommendation } from "./repo-scan-recommendation";
 
 const AWS_REGIONS = [
 	{ value: "us-east-1", label: "US East (N. Virginia)" },
@@ -50,23 +51,20 @@ const AWS_REGIONS = [
 const schema = z.object({
 	awsAccessKeyId: z.string().min(1, "AWS Access Key ID is required"),
 	awsSecretAccessKey: z.string().min(1, "AWS Secret Access Key is required"),
+	certificateArn: z.string().optional(),
 	awsRegion: z.string().min(1, "Region is required"),
 	parentDomain: z
 		.string()
 		.optional()
 		.refine(
-			(val) =>
-				!val ||
-				/^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$/.test(val),
+			(val) => !val || /^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$/.test(val),
 			"Enter a valid domain (e.g. example.com)",
 		),
 	subdomain: z
 		.string()
 		.optional()
 		.refine(
-			(val) =>
-				!val ||
-				/^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$/.test(val),
+			(val) => !val || /^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$/.test(val),
 			"Enter a valid fully-qualified domain (e.g. myapp.example.com)",
 		),
 	buildCommand: z.string().optional(),
@@ -82,6 +80,11 @@ interface Props {
 
 export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 	const utils = api.useUtils();
+	const { data: app } = api.application.one.useQuery({ applicationId });
+	const target = api.application.update.useMutation({
+		onSuccess: () => utils.application.one.invalidate({ applicationId }),
+		onError: () => toast.error("Could not change deployment target"),
+	});
 
 	const { data: existing } = api.awsDeployment.getByApplicationId.useQuery(
 		{ applicationId },
@@ -99,6 +102,7 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 			awsAccessKeyId: "",
 			awsSecretAccessKey: "",
 			awsRegion: "us-east-1",
+			certificateArn: "",
 			parentDomain: "",
 			subdomain: "",
 			buildCommand: "npm run build",
@@ -114,6 +118,7 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 				awsAccessKeyId: "",
 				awsSecretAccessKey: "",
 				awsRegion: existing.awsRegion,
+				certificateArn: existing.certificateArn ?? "",
 				parentDomain: existing.parentDomain ?? "",
 				subdomain: existing.subdomain ?? "",
 				buildCommand: existing.buildCommand ?? "npm run build",
@@ -129,6 +134,7 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 			awsAccessKeyId: values.awsAccessKeyId,
 			awsSecretAccessKey: values.awsSecretAccessKey,
 			awsRegion: values.awsRegion,
+			certificateArn: values.certificateArn?.trim() || undefined,
 			parentDomain: values.parentDomain || undefined,
 			subdomain: values.subdomain || undefined,
 			buildCommand: values.buildCommand?.trim() ?? "",
@@ -165,17 +171,49 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 					AWS Static Hosting
 				</CardTitle>
 				<CardDescription>
-					Automatically provision S3, CloudFront, and Route 53 to serve
-					this application as a static site. The subdomain is created
-					automatically in your Route 53 hosted zone.
+					Automatically provision S3, CloudFront, and Route 53 to serve this
+					application as a static site. The subdomain is created automatically
+					in your Route 53 hosted zone.
 				</CardDescription>
 			</CardHeader>
 			<CardContent>
-				<Form {...form}>
-					<form
-						onSubmit={form.handleSubmit(onSubmit)}
-						className="space-y-6"
+				<RepoScanRecommendation
+					applicationId={applicationId}
+					onApply={(result) => {
+						if (result.recommendedDeploymentTarget !== "aws_static") {
+							toast.info("Use server deployment for this project");
+							return;
+						}
+						form.setValue("buildCommand", result.recommendedBuildCommand ?? "");
+						form.setValue(
+							"publishDirectory",
+							result.recommendedPublishDirectory ?? "dist",
+						);
+					}}
+				/>
+				{app && (existing || app.deploymentTarget === "aws_static") && (
+					<Button
+						className="my-4"
+						type="button"
+						variant="outline"
+						disabled={target.isPending || existing?.status === "provisioning"}
+						onClick={() =>
+							target.mutate({
+								applicationId,
+								deploymentTarget:
+									app.deploymentTarget === "aws_static"
+										? "server"
+										: "aws_static",
+							})
+						}
 					>
+						{app.deploymentTarget === "aws_static"
+							? "Switch to server deployments"
+							: "Use AWS for future deployments"}
+					</Button>
+				)}
+				<Form {...form}>
+					<form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
 						{/* AWS Credentials */}
 						<div className="space-y-4">
 							<h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">
@@ -189,7 +227,7 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 										<FormLabel>Access Key ID</FormLabel>
 										<FormControl>
 											<Input
-												placeholder="AKIAIOSFODNN7EXAMPLE"
+												placeholder="Enter your access key ID"
 												{...field}
 											/>
 										</FormControl>
@@ -206,7 +244,7 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 										<FormControl>
 											<Input
 												type="password"
-												placeholder="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+												placeholder="Enter your secret access key"
 												{...field}
 											/>
 										</FormControl>
@@ -220,10 +258,7 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 								render={({ field }) => (
 									<FormItem>
 										<FormLabel>Region</FormLabel>
-										<Select
-											onValueChange={field.onChange}
-											value={field.value}
-										>
+										<Select onValueChange={field.onChange} value={field.value}>
 											<FormControl>
 												<SelectTrigger>
 													<SelectValue placeholder="Select region" />
@@ -258,15 +293,12 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 											Parent Domain
 										</FormLabel>
 										<FormControl>
-											<Input
-												placeholder="example.com"
-												{...field}
-											/>
+											<Input placeholder="example.com" {...field} />
 										</FormControl>
 										<FormDescription>
 											Your root domain hosted in Route 53 (e.g.{" "}
-											<code>example.com</code>). When provided without a
-											custom subdomain, the system automatically creates{" "}
+											<code>example.com</code>). When provided without a custom
+											subdomain, the system automatically creates{" "}
 											<code>&lt;app-name&gt;.example.com</code> in Route 53.
 										</FormDescription>
 										<FormMessage />
@@ -280,16 +312,30 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 									<FormItem>
 										<FormLabel>Custom Subdomain (Optional Override)</FormLabel>
 										<FormControl>
-											<Input
-												placeholder="myapp.example.com"
-												{...field}
-											/>
+											<Input placeholder="myapp.example.com" {...field} />
 										</FormControl>
 										<FormDescription>
 											Override the auto-generated subdomain with a specific
 											fully-qualified domain. Leave blank to auto-generate from
 											the Parent Domain above, or to use only the CloudFront URL
 											if no Parent Domain is set.
+										</FormDescription>
+										<FormMessage />
+									</FormItem>
+								)}
+							/>
+							<FormField
+								control={form.control}
+								name="certificateArn"
+								render={({ field }) => (
+									<FormItem>
+										<FormLabel>ACM certificate ARN</FormLabel>
+										<FormControl>
+											<Input {...field} />
+										</FormControl>
+										<FormDescription>
+											Custom domains require an issued certificate in us-east-1
+											covering the hostname.
 										</FormDescription>
 										<FormMessage />
 									</FormItem>
@@ -308,7 +354,8 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 											/>
 										</FormControl>
 										<FormDescription>
-											Leave blank to auto-generate: dokploy-{"{appname}"}-{"{id}"}
+											Leave blank to auto-generate: dokploy-{"{appname}"}-
+											{"{id}"}
 										</FormDescription>
 										<FormMessage />
 									</FormItem>
@@ -331,7 +378,8 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 											<Input placeholder="npm run build" {...field} />
 										</FormControl>
 										<FormDescription>
-											Leave blank if the repository already contains pre-built files.
+											Leave blank if the repository already contains pre-built
+											files.
 										</FormDescription>
 										<FormMessage />
 									</FormItem>
@@ -347,7 +395,8 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 											<Input placeholder="dist" {...field} />
 										</FormControl>
 										<FormDescription>
-											Directory containing the static files to upload (e.g. dist, build, out, public).
+											Directory containing the static files to upload (e.g.
+											dist, build, out, public).
 										</FormDescription>
 										<FormMessage />
 									</FormItem>
@@ -356,20 +405,27 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 						</div>
 
 						<div className="flex gap-3 flex-wrap">
-							<Button type="submit" disabled={isPending}>
+							<Button
+								type="submit"
+								disabled={isPending || existing?.status === "provisioning"}
+							>
 								{isPending ? "Saving…" : "Save Configuration"}
 							</Button>
-							{existing && existing.status !== "active" && (
-								<Button
-									type="button"
-									variant="outline"
-									onClick={handleProvision}
-									disabled={isProvisioning}
-								>
-									<Server className="h-4 w-4 mr-2" />
-									{isProvisioning ? "Provisioning…" : "Provision AWS Infrastructure"}
-								</Button>
-							)}
+							{existing &&
+								existing.status !== "active" &&
+								existing.status !== "provisioning" && (
+									<Button
+										type="button"
+										variant="outline"
+										onClick={handleProvision}
+										disabled={isProvisioning}
+									>
+										<Server className="h-4 w-4 mr-2" />
+										{isProvisioning
+											? "Provisioning…"
+											: "Provision AWS Infrastructure"}
+									</Button>
+								)}
 						</div>
 					</form>
 				</Form>

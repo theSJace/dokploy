@@ -7,9 +7,11 @@ import {
 	findAwsDeploymentById,
 	getBuildAppDirectory,
 	provisionAWSInfrastructure,
+	provisionExpired,
 	removeAwsDeployment,
 	scanRepository,
 	updateAwsDeployment,
+	withServerSftp,
 } from "@dokploy/server";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
@@ -54,14 +56,15 @@ export const awsDeploymentRouter = createTRPCRouter({
 					awsAccessKeyId: input.awsAccessKeyId,
 					awsSecretAccessKey: input.awsSecretAccessKey,
 					awsRegion: input.awsRegion,
+					certificateArn: input.certificateArn ?? null,
 					parentDomain: input.parentDomain ?? null,
 					subdomain: input.subdomain ?? null,
 					buildCommand: input.buildCommand,
 					publishDirectory: input.publishDirectory,
-					s3BucketName: input.s3BucketName,
+					s3BucketName: input.s3BucketName ?? null,
 					// Reset provisioning state so re-provisioning picks up changes
 					status: "pending",
-					cfStackName: null,
+
 					cloudfrontDistributionId: null,
 					cloudfrontDomainName: null,
 					route53HostedZoneId: null,
@@ -74,6 +77,7 @@ export const awsDeploymentRouter = createTRPCRouter({
 				awsAccessKeyId: input.awsAccessKeyId,
 				awsSecretAccessKey: input.awsSecretAccessKey,
 				awsRegion: input.awsRegion,
+				certificateArn: input.certificateArn ?? null,
 				parentDomain: input.parentDomain ?? null,
 				subdomain: input.subdomain ?? null,
 				buildCommand: input.buildCommand ?? "npm run build",
@@ -109,8 +113,10 @@ export const awsDeploymentRouter = createTRPCRouter({
 			);
 			if (!config) return null;
 			return {
-				status: config.status,
+				status: provisionExpired(config) ? ("error" as const) : config.status,
 				awsRegion: config.awsRegion,
+				certificateArn:
+					ctx.user.role === "member" ? undefined : config.certificateArn,
 				parentDomain: config.parentDomain,
 				subdomain: config.subdomain,
 				s3BucketName: config.s3BucketName,
@@ -149,6 +155,11 @@ export const awsDeploymentRouter = createTRPCRouter({
 				});
 			}
 
+			if (config.status === "provisioning" && !provisionExpired(config))
+				throw new TRPCError({
+					code: "CONFLICT",
+					message: "Already provisioning",
+				});
 			// Provision in the background — status updates happen via DB
 			provisionAWSInfrastructure(
 				config.awsDeploymentId,
@@ -203,8 +214,11 @@ export const awsDeploymentRouter = createTRPCRouter({
 					: codeDir;
 
 			try {
-				const result = await scanRepository(repoRoot);
-				return result;
+				const serverId = application.buildServerId || application.serverId;
+				if (!serverId) return await scanRepository(repoRoot);
+				return await withServerSftp(serverId, (sftp) =>
+					scanRepository(repoRoot, sftp),
+				);
 			} catch (err: any) {
 				throw new TRPCError({
 					code: "BAD_REQUEST",

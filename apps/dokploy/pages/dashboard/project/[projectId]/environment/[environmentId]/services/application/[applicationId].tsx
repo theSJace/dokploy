@@ -21,6 +21,8 @@ import { ShowBuildServer } from "@/components/dashboard/application/advanced/sho
 import { ShowResources } from "@/components/dashboard/application/advanced/show-resources";
 import { ShowTraefikConfig } from "@/components/dashboard/application/advanced/traefik/show-traefik-config";
 import { ShowVolumes } from "@/components/dashboard/application/advanced/volumes/show-volumes";
+import { AwsDeploymentSetup } from "@/components/dashboard/application/aws-deployment/aws-deployment-setup";
+import { AwsDeploymentStatus } from "@/components/dashboard/application/aws-deployment/aws-deployment-status";
 import { ShowDeployments } from "@/components/dashboard/application/deployments/show-deployments";
 import { ShowDomains } from "@/components/dashboard/application/domains/show-domains";
 import { ShowEnvironment } from "@/components/dashboard/application/environment/show";
@@ -262,6 +264,18 @@ const Service = (
 									<TabsContent value="general">
 										<div className="flex flex-col gap-4 pt-2.5">
 											<ShowGeneralApplication applicationId={applicationId} />
+											{(auth?.role === "admin" || auth?.role === "owner") &&
+												data?.sourceType !== "docker" && (
+													<details>
+														<summary className="cursor-pointer">
+															AWS static hosting
+														</summary>
+														<AwsDeploymentSetup applicationId={applicationId} />
+														<AwsDeploymentStatus
+															applicationId={applicationId}
+														/>
+													</details>
+												)}
 										</div>
 									</TabsContent>
 									<TabsContent value="environment">

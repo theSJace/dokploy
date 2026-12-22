@@ -19,10 +19,13 @@ export function staticRecipe(command: string, directory: string) {
 	) {
 		throw new Error("Publish directory must be inside the project");
 	}
+	if (path.normalize(output) === "." && command.trim())
+		throw new Error("Choose a dedicated output directory for builds");
 	const build = command.trim();
 	const ruby = /^bundle\s/.test(build);
 	const hugo = /^hugo\s/.test(build);
 	const lines = [
+		"# syntax=docker/dockerfile:1.19",
 		"FROM " +
 			(ruby ? "ruby:3.3-bookworm" : "node:22-bookworm-slim") +
 			" AS builder",
@@ -32,7 +35,7 @@ export function staticRecipe(command: string, directory: string) {
 				]
 			: []),
 		"WORKDIR /workspace",
-		"COPY --exclude=.git --exclude=.env* --exclude=node_modules --chown=1000:1000 . .",
+		"COPY --exclude=.git --exclude=.env* --exclude=.npmrc --exclude=*.pem --exclude=*.key --exclude=node_modules --chown=1000:1000 . .",
 		"RUN chown 1000:1000 /workspace",
 		"USER 1000:1000",
 		"ENV HOME=/tmp",

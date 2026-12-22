@@ -7,24 +7,25 @@
  *   - Publish directory (dist, build, out, public, etc.)
  *   - Build command (e.g. "npm run build")
  */
+import type { SFTPWrapper, FileEntryWithStats } from "ssh2";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
 export type DetectedProjectType =
-	| "static_html"      // Pure HTML/CSS/JS, no build needed
-	| "vite"             // Vite-based (React, Vue, Svelte, vanilla)
+	| "static_html" // Pure HTML/CSS/JS, no build needed
+	| "vite" // Vite-based (React, Vue, Svelte, vanilla)
 	| "create_react_app" // CRA
-	| "nextjs_static"   // Next.js with output: export
-	| "nextjs_ssr"      // Next.js SSR (requires Node server)
-	| "nuxtjs"           // Nuxt.js
-	| "gatsby"           // Gatsby static site
-	| "hugo"             // Hugo static site
-	| "jekyll"           // Jekyll static site
-	| "astro"            // Astro
-	| "svelte"           // SvelteKit
-	| "angular"          // Angular (ng build)
-	| "vue"              // Vue CLI
-	| "node_app"         // Generic Node.js server app
+	| "nextjs_static" // Next.js with output: export
+	| "nextjs_ssr" // Next.js SSR (requires Node server)
+	| "nuxtjs" // Nuxt.js
+	| "gatsby" // Gatsby static site
+	| "hugo" // Hugo static site
+	| "jekyll" // Jekyll static site
+	| "astro" // Astro
+	| "svelte" // SvelteKit
+	| "angular" // Angular (ng build)
+	| "vue" // Vue CLI
+	| "node_app" // Generic Node.js server app
 	| "python"
 	| "go"
 	| "ruby"
@@ -61,21 +62,36 @@ export interface ScanResult {
 // ---------------------------------------------------------------------------
 
 /** List files/dirs at the root of the repo (one level deep). */
-async function listRootEntries(
-	repoPath: string,
-): Promise<{ name: string; isDir: boolean }[]> {
-	try {
-		const entries = await readdir(repoPath, { withFileTypes: true });
-		return entries.map((e) => ({ name: e.name, isDir: e.isDirectory() }));
-	} catch {
-		return [];
+async function listRootEntries(repoPath: string, remote?: SFTPWrapper) {
+	if (remote) {
+		const files = await new Promise<FileEntryWithStats[]>((resolve, reject) =>
+			remote.readdir(repoPath, (err, files) =>
+				err ? reject(err) : resolve(files),
+			),
+		);
+		return files
+			.filter((e) => e.attrs.isFile() || e.attrs.isDirectory())
+			.map((e) => ({ name: e.filename, isDir: e.attrs.isDirectory() }));
 	}
+	const files = await readdir(repoPath, { withFileTypes: true });
+	return files
+		.filter((e) => e.isFile() || e.isDirectory())
+		.map((e) => ({ name: e.name, isDir: e.isDirectory() }));
 }
-
-async function readJsonFile(filePath: string): Promise<Record<string, any> | null> {
+function readConfig(file: string, remote?: SFTPWrapper): Promise<string> {
+	if (!remote) return readFile(file, "utf8");
+	return new Promise((resolve, reject) =>
+		remote.readFile(file, (err, data) =>
+			err ? reject(err) : resolve(data.toString("utf8")),
+		),
+	);
+}
+async function readJsonFile(
+	filePath: string,
+	remote?: SFTPWrapper,
+): Promise<Record<string, any> | null> {
 	try {
-		const content = await readFile(filePath, "utf-8");
-		return JSON.parse(content);
+		return JSON.parse(await readConfig(filePath, remote));
 	} catch {
 		return null;
 	}
@@ -95,15 +111,23 @@ function hasFile(
 // Main scanner
 // ---------------------------------------------------------------------------
 
-export const scanRepository = async (repoPath: string): Promise<ScanResult> => {
-	const entries = await listRootEntries(repoPath);
+export const scanRepository = async (
+	repoPath: string,
+	remote?: SFTPWrapper,
+): Promise<ScanResult> => {
+	const entries = await listRootEntries(repoPath, remote).catch(() => {
+		throw new Error("Repository has not been cloned yet or cannot be read");
+	});
 	const fileNames = entries.map((e) => e.name);
 	const signals: string[] = [];
 
 	// -------------------------------------------------------------------------
 	// Docker-first checks
 	// -------------------------------------------------------------------------
-	if (fileNames.includes("docker-compose.yml") || fileNames.includes("compose.yml")) {
+	if (
+		fileNames.includes("docker-compose.yml") ||
+		fileNames.includes("compose.yml")
+	) {
 		signals.push("Found docker-compose.yml");
 		return {
 			detectedType: "compose",
@@ -132,7 +156,11 @@ export const scanRepository = async (repoPath: string): Promise<ScanResult> => {
 	// -------------------------------------------------------------------------
 	// Non-Node language checks (no static output → server deployment)
 	// -------------------------------------------------------------------------
-	if (fileNames.includes("requirements.txt") || fileNames.includes("pyproject.toml") || fileNames.includes("setup.py")) {
+	if (
+		fileNames.includes("requirements.txt") ||
+		fileNames.includes("pyproject.toml") ||
+		fileNames.includes("setup.py")
+	) {
 		signals.push("Found Python project files");
 		return {
 			detectedType: "python",
@@ -171,7 +199,11 @@ export const scanRepository = async (repoPath: string): Promise<ScanResult> => {
 		};
 	}
 
-	if (fileNames.includes("pom.xml") || fileNames.includes("build.gradle") || fileNames.includes("build.gradle.kts")) {
+	if (
+		fileNames.includes("pom.xml") ||
+		fileNames.includes("build.gradle") ||
+		fileNames.includes("build.gradle.kts")
+	) {
 		signals.push("Found Java/JVM build file");
 		return {
 			detectedType: "java",
@@ -200,9 +232,19 @@ export const scanRepository = async (repoPath: string): Promise<ScanResult> => {
 	// -------------------------------------------------------------------------
 	// Static site generators (no package.json)
 	// -------------------------------------------------------------------------
-	if (fileNames.includes("config.toml") || fileNames.includes("hugo.toml") || fileNames.includes("config.yaml")) {
-		if (fileNames.includes("content") || fileNames.includes("themes") || fileNames.includes("layouts")) {
-			signals.push("Found Hugo project structure (config.toml + content/themes/layouts)");
+	if (
+		fileNames.includes("config.toml") ||
+		fileNames.includes("hugo.toml") ||
+		fileNames.includes("config.yaml")
+	) {
+		if (
+			fileNames.includes("content") ||
+			fileNames.includes("themes") ||
+			fileNames.includes("layouts")
+		) {
+			signals.push(
+				"Found Hugo project structure (config.toml + content/themes/layouts)",
+			);
 			return {
 				detectedType: "hugo",
 				recommendedBuildType: "nixpacks",
@@ -259,7 +301,9 @@ export const scanRepository = async (repoPath: string): Promise<ScanResult> => {
 	}
 
 	signals.push("Found package.json");
-	const pkg = await readJsonFile(path.join(repoPath, "package.json"));
+	const pkg = fileNames.includes("package.json")
+		? await readJsonFile(path.join(repoPath, "package.json"), remote)
+		: null;
 	const deps: Record<string, string> = {
 		...(pkg?.dependencies || {}),
 		...(pkg?.devDependencies || {}),
@@ -275,17 +319,30 @@ export const scanRepository = async (repoPath: string): Promise<ScanResult> => {
 	if (deps["next"]) {
 		signals.push("Found 'next' dependency");
 		// Check if next.config has output: 'export'
-		const nextConfigFiles = ["next.config.js", "next.config.mjs", "next.config.ts"];
+		const nextConfigFiles = [
+			"next.config.js",
+			"next.config.mjs",
+			"next.config.ts",
+		];
 		let isStaticExport = false;
 		for (const cfgFile of nextConfigFiles) {
 			if (fileNames.includes(cfgFile)) {
 				try {
-					const cfgContent = await readFile(path.join(repoPath, cfgFile), "utf-8");
-					if (cfgContent.includes("output") && cfgContent.includes("export")) {
+					const cfgContent = await readConfig(
+						path.join(repoPath, cfgFile),
+						remote,
+					);
+					if (
+						/(?:^|[,{])\s*["']?output["']?\s*:\s*(["'])export\1\s*(?=[,}])/m.test(
+							cfgContent,
+						)
+					) {
 						isStaticExport = true;
 						signals.push(`${cfgFile} has output: 'export'`);
 					}
-				} catch { /* ignore */ }
+				} catch {
+					/* ignore */
+				}
 			}
 		}
 		if (isStaticExport) {
@@ -312,7 +369,11 @@ export const scanRepository = async (repoPath: string): Promise<ScanResult> => {
 	}
 
 	// Vite (React/Vue/Svelte/vanilla via Vite)
-	if (deps["vite"] || deps["@vitejs/plugin-react"] || deps["@vitejs/plugin-vue"]) {
+	if (
+		deps["vite"] ||
+		deps["@vitejs/plugin-react"] ||
+		deps["@vitejs/plugin-vue"]
+	) {
 		signals.push("Found Vite");
 		return {
 			detectedType: "vite",
@@ -357,17 +418,30 @@ export const scanRepository = async (repoPath: string): Promise<ScanResult> => {
 	if (deps["astro"]) {
 		signals.push("Found Astro");
 		// Astro can be static or SSR — check astro.config
-		const astroConfigFiles = ["astro.config.mjs", "astro.config.ts", "astro.config.js"];
+		const astroConfigFiles = [
+			"astro.config.mjs",
+			"astro.config.ts",
+			"astro.config.js",
+		];
 		let isStaticAstro = true; // default to static if no adapter
 		for (const cfgFile of astroConfigFiles) {
 			if (fileNames.includes(cfgFile)) {
 				try {
-					const cfgContent = await readFile(path.join(repoPath, cfgFile), "utf-8");
-					if (cfgContent.includes("@astrojs/node") || cfgContent.includes("@astrojs/vercel") || cfgContent.includes("@astrojs/netlify")) {
+					const cfgContent = await readConfig(
+						path.join(repoPath, cfgFile),
+						remote,
+					);
+					if (
+						cfgContent.includes("@astrojs/node") ||
+						cfgContent.includes("@astrojs/vercel") ||
+						cfgContent.includes("@astrojs/netlify")
+					) {
 						isStaticAstro = false;
 						signals.push(`${cfgFile} uses a server adapter`);
 					}
-				} catch { /* ignore */ }
+				} catch {
+					/* ignore */
+				}
 			}
 		}
 		return {
@@ -385,7 +459,7 @@ export const scanRepository = async (repoPath: string): Promise<ScanResult> => {
 	if (deps["@sveltejs/kit"]) {
 		signals.push("Found SvelteKit");
 		// Static adapter → static, otherwise server
-		const isStatic = !!(deps["@sveltejs/adapter-static"]);
+		const isStatic = !!deps["@sveltejs/adapter-static"];
 		if (isStatic) signals.push("Found @sveltejs/adapter-static");
 		return {
 			detectedType: "svelte",
@@ -447,8 +521,15 @@ export const scanRepository = async (repoPath: string): Promise<ScanResult> => {
 	if (hasBuildScript) {
 		signals.push("Found generic package.json with build script");
 		// Heuristic: if it outputs to dist/build/out it might be static
-		const outDirHint = scripts.build?.match(/(?:--outDir|--out-dir|--output|--dest)\s+(\S+)/)?.[1];
-		const likelyStatic = !!(deps["express"] === undefined && !deps["fastify"] && !deps["koa"] && !deps["hapi"]);
+		const outDirHint = scripts.build?.match(
+			/(?:--outDir|--out-dir|--output|--dest)\s+(\S+)/,
+		)?.[1];
+		const likelyStatic = !!(
+			deps["express"] === undefined &&
+			!deps["fastify"] &&
+			!deps["koa"] &&
+			!deps["hapi"]
+		);
 		return {
 			detectedType: "node_app",
 			recommendedBuildType: "nixpacks",
@@ -461,7 +542,9 @@ export const scanRepository = async (repoPath: string): Promise<ScanResult> => {
 	}
 
 	// Plain Node.js app (server-side)
-	signals.push("Found package.json without recognisable framework or build script");
+	signals.push(
+		"Found package.json without recognisable framework or build script",
+	);
 	return {
 		detectedType: "node_app",
 		recommendedBuildType: "nixpacks",

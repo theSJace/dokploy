@@ -203,7 +203,13 @@ async function publishStatic(
 				application.applicationId,
 				application.appName,
 				dir,
-				append,
+				async (message) => {
+					try {
+						await append(message);
+					} catch {
+						console.warn("Could not write AWS deployment log");
+					}
+				},
 			),
 	});
 }
