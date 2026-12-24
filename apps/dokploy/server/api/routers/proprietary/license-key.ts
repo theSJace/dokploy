@@ -4,7 +4,13 @@ import { hasValidLicense, validateLicenseKey } from "@dokploy/server/index";
 import { TRPCError } from "@trpc/server";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
-import { adminProcedure, createTRPCRouter } from "@/server/api/trpc";
+import {
+	adminProcedure,
+	createTRPCRouter,
+	protectedProcedure,
+	requireSensitiveVerification,
+} from "@/server/api/trpc";
+import { audit } from "@/server/api/utils/audit";
 import {
 	activateLicenseKey,
 	deactivateLicenseKey,
@@ -12,6 +18,7 @@ import {
 
 export const licenseKeyRouter = createTRPCRouter({
 	activate: adminProcedure
+		.use(requireSensitiveVerification)
 		.input(z.object({ licenseKey: z.string().min(1) }))
 		.mutation(async ({ input, ctx }) => {
 			try {
@@ -49,6 +56,10 @@ export const licenseKeyRouter = createTRPCRouter({
 						isValidEnterpriseLicense: true,
 					})
 					.where(eq(user.id, currentUserId));
+				await audit(ctx, {
+					action: "create",
+					resourceType: "licenseKey",
+				});
 				return { success: true };
 			} catch (error) {
 				throw new TRPCError({
@@ -113,51 +124,64 @@ export const licenseKeyRouter = createTRPCRouter({
 			});
 		}
 	}),
-	deactivate: adminProcedure.mutation(async ({ ctx }) => {
-		try {
-			const currentUserId = ctx.user.id;
-			const currentUser = await db.query.user.findFirst({
-				where: eq(user.id, currentUserId),
-			});
-			if (!currentUser) {
-				throw new TRPCError({
-					code: "NOT_FOUND",
-					message: "User not found",
+	deactivate: adminProcedure
+		.use(requireSensitiveVerification)
+		.mutation(async ({ ctx }) => {
+			try {
+				const currentUserId = ctx.user.id;
+				const currentUser = await db.query.user.findFirst({
+					where: eq(user.id, currentUserId),
 				});
-			}
-			if (!currentUser.licenseKey) {
-				throw new TRPCError({
-					code: "BAD_REQUEST",
-					message: "No license key found",
-				});
-			}
+				if (!currentUser) {
+					throw new TRPCError({
+						code: "NOT_FOUND",
+						message: "User not found",
+					});
+				}
+				if (!currentUser.licenseKey) {
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message: "No license key found",
+					});
+				}
 
-			if (ctx.user.role !== "owner") {
+				if (ctx.user.role !== "owner") {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: "You are not authorized to deactivate a license key",
+					});
+				}
+
+				try {
+					await deactivateLicenseKey(currentUser.licenseKey);
+				} catch (err) {
+					console.error("Failed to deactivate license key remotely:", err);
+				}
+
+				// Audit entries are only stored while the license is valid.
+				await audit(ctx, {
+					action: "delete",
+					resourceType: "licenseKey",
+				});
+
+				await db
+					.update(user)
+					.set({
+						licenseKey: null,
+						isValidEnterpriseLicense: false,
+					})
+					.where(eq(user.id, currentUserId));
+				return { success: true };
+			} catch (error) {
 				throw new TRPCError({
-					code: "FORBIDDEN",
-					message: "You are not authorized to deactivate a license key",
+					code: "INTERNAL_SERVER_ERROR",
+					message:
+						error instanceof Error
+							? error.message
+							: "Failed to deactivate license key",
 				});
 			}
-
-			await deactivateLicenseKey(currentUser.licenseKey);
-			await db
-				.update(user)
-				.set({
-					licenseKey: null,
-					isValidEnterpriseLicense: false,
-				})
-				.where(eq(user.id, currentUserId));
-			return { success: true };
-		} catch (error) {
-			throw new TRPCError({
-				code: "INTERNAL_SERVER_ERROR",
-				message:
-					error instanceof Error
-						? error.message
-						: "Failed to deactivate license key",
-			});
-		}
-	}),
+		}),
 	getEnterpriseSettings: adminProcedure.query(async ({ ctx }) => {
 		const currentUserId = ctx.user.id;
 		const currentUser = await db.query.user.findFirst({
@@ -183,10 +207,11 @@ export const licenseKeyRouter = createTRPCRouter({
 			licenseKey: currentUser.licenseKey ?? "",
 		};
 	}),
-	haveValidLicenseKey: adminProcedure.query(async ({ ctx }) => {
+	haveValidLicenseKey: protectedProcedure.query(async ({ ctx }) => {
 		return await hasValidLicense(ctx.session.activeOrganizationId);
 	}),
 	updateEnterpriseSettings: adminProcedure
+		.use(requireSensitiveVerification)
 		.input(
 			z.object({
 				enableEnterpriseFeatures: z.boolean().optional(),
@@ -210,12 +235,33 @@ export const licenseKeyRouter = createTRPCRouter({
 					});
 				}
 
+				// Audit entries are only stored while the license is valid.
+				if (!input.enableEnterpriseFeatures) {
+					await audit(ctx, {
+						action: "update",
+						resourceType: "licenseKey",
+						metadata: {
+							enableEnterpriseFeatures: input.enableEnterpriseFeatures,
+						},
+					});
+				}
+
 				await db
 					.update(user)
 					.set({
 						enableEnterpriseFeatures: input.enableEnterpriseFeatures,
 					})
 					.where(eq(user.id, currentUserId));
+
+				if (input.enableEnterpriseFeatures) {
+					await audit(ctx, {
+						action: "update",
+						resourceType: "licenseKey",
+						metadata: {
+							enableEnterpriseFeatures: input.enableEnterpriseFeatures,
+						},
+					});
+				}
 
 				return true;
 			} catch (error) {

@@ -1,6 +1,5 @@
 import path from "node:path";
 import {
-	checkServiceAccess,
 	createAwsDeployment,
 	findApplicationById,
 	findAwsDeploymentByApplicationId,
@@ -13,6 +12,7 @@ import {
 	updateAwsDeployment,
 	withServerSftp,
 } from "@dokploy/server";
+import { checkServiceAccess } from "@dokploy/server/services/permission";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
@@ -100,14 +100,7 @@ export const awsDeploymentRouter = createTRPCRouter({
 			) {
 				throw new TRPCError({ code: "UNAUTHORIZED", message: "Unauthorised" });
 			}
-			if (ctx.user.role === "member") {
-				await checkServiceAccess(
-					ctx.user.id,
-					input.applicationId,
-					ctx.session.activeOrganizationId,
-					"access",
-				);
-			}
+			await checkServiceAccess(ctx, input.applicationId, "read");
 			const config = await findAwsDeploymentByApplicationId(
 				input.applicationId,
 			);

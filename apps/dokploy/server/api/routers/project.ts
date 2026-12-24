@@ -1,18 +1,16 @@
 import {
-	addNewEnvironment,
-	addNewProject,
-	checkProjectAccess,
+	assertServiceRepositoryAllowed,
 	createApplication,
 	createBackup,
 	createCompose,
 	createDomain,
+	createLibsql,
 	createMariadb,
 	createMongo,
 	createMount,
 	createMysql,
 	createPort,
 	createPostgres,
-	createPreviewDeployment,
 	createProject,
 	createRedirect,
 	createRedis,
@@ -21,18 +19,41 @@ import {
 	findApplicationById,
 	findComposeById,
 	findEnvironmentById,
+	findLibsqlById,
 	findMariadbById,
-	findMemberById,
 	findMongoById,
 	findMySqlById,
 	findPostgresById,
 	findProjectById,
 	findRedisById,
 	findUserById,
+	hasActiveCloudServers,
 	IS_CLOUD,
+	renameVolumeForDuplicate,
 	updateProjectById,
+	updateUser,
 } from "@dokploy/server";
 import { db } from "@dokploy/server/db";
+import { reassignResources } from "@dokploy/server/services/assignment";
+import {
+	addNewEnvironment,
+	addNewProject,
+	addNewService,
+	assertEnvironmentAccess,
+	checkPermission,
+	checkProjectAccess,
+	checkServicePermissionAndAccess,
+	findMemberByUserId,
+	getDomainRestriction,
+	hasPermission,
+	isDomainAllowed,
+	previewViolation,
+	stripTraefikLabels,
+} from "@dokploy/server/services/permission";
+import {
+	findOrganizationProjectTree,
+	serviceColumns,
+} from "@dokploy/server/services/project";
 import { TRPCError } from "@trpc/server";
 import { and, desc, eq, ilike, or, sql } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
@@ -41,7 +62,10 @@ import {
 	adminProcedure,
 	createTRPCRouter,
 	protectedProcedure,
+	requireSensitiveVerification,
+	withPermission,
 } from "@/server/api/trpc";
+import { audit } from "@/server/api/utils/audit";
 import {
 	apiCreateProject,
 	apiFindOneProject,
@@ -50,30 +74,31 @@ import {
 	applications,
 	compose,
 	environments,
+	libsql,
 	mariadb,
 	mongo,
 	mysql,
 	postgres,
 	projects,
 	redis,
+	serviceType,
 } from "@/server/db/schema";
+import { getBillingStatus, hasPlanAccess } from "@/server/utils/billing";
 
 export const projectRouter = createTRPCRouter({
 	create: protectedProcedure
 		.input(apiCreateProject)
 		.mutation(async ({ ctx, input }) => {
 			try {
-				if (ctx.user.role === "member") {
-					await checkProjectAccess(
-						ctx.user.id,
-						"create",
-						ctx.session.activeOrganizationId,
-					);
-				}
+				await checkProjectAccess(ctx, "create");
 
 				const admin = await findUserById(ctx.user.ownerId);
 
-				if (admin.serversQuantity === 0 && IS_CLOUD) {
+				if (
+					IS_CLOUD &&
+					admin.serversQuantity === 0 &&
+					!(await hasActiveCloudServers(ctx.session.activeOrganizationId))
+				) {
 					throw new TRPCError({
 						code: "NOT_FOUND",
 						message: "No servers available, Please subscribe to a plan",
@@ -83,21 +108,18 @@ export const projectRouter = createTRPCRouter({
 				const project = await createProject(
 					input,
 					ctx.session.activeOrganizationId,
+					ctx.user.id,
 				);
-				if (ctx.user.role === "member") {
-					await addNewProject(
-						ctx.user.id,
-						project.project.projectId,
-						ctx.session.activeOrganizationId,
-					);
+				await addNewProject(ctx, project.project.projectId);
 
-					await addNewEnvironment(
-						ctx.user.id,
-						project?.environment?.environmentId || "",
-						ctx.session.activeOrganizationId,
-					);
-				}
+				await addNewEnvironment(ctx, project?.environment?.environmentId || "");
 
+				await audit(ctx, {
+					action: "create",
+					resourceType: "project",
+					resourceId: project.project.projectId,
+					resourceName: project.project.name,
+				});
 				return project;
 			} catch (error) {
 				throw new TRPCError({
@@ -111,18 +133,19 @@ export const projectRouter = createTRPCRouter({
 	one: protectedProcedure
 		.input(apiFindOneProject)
 		.query(async ({ input, ctx }) => {
-			if (ctx.user.role === "member") {
-				const { accessedServices } = await findMemberById(
-					ctx.user.id,
-					ctx.session.activeOrganizationId,
-				);
+			if (ctx.user.role !== "owner" && ctx.user.role !== "admin") {
+				const { accessedServices, accessedProjects, accessedEnvironments } =
+					await findMemberByUserId(
+						ctx.user.id,
+						ctx.session.activeOrganizationId,
+					);
 
-				await checkProjectAccess(
-					ctx.user.id,
-					"access",
-					ctx.session.activeOrganizationId,
-					input.projectId,
-				);
+				if (!accessedProjects.includes(input.projectId)) {
+					throw new TRPCError({
+						code: "UNAUTHORIZED",
+						message: "You don't have access to this project",
+					});
+				}
 
 				const project = await db.query.projects.findFirst({
 					where: and(
@@ -131,40 +154,70 @@ export const projectRouter = createTRPCRouter({
 					),
 					with: {
 						environments: {
+							where: buildAccessFilter(
+								environments.environmentId,
+								accessedEnvironments,
+							),
 							with: {
 								applications: {
-									where: buildServiceFilter(
+									columns: {
+										...serviceColumns,
+										applicationId: true,
+										icon: true,
+									},
+									with: { server: { columns: { name: true } } },
+									where: buildAccessFilter(
 										applications.applicationId,
 										accessedServices,
 									),
 								},
 								compose: {
-									where: buildServiceFilter(
-										compose.composeId,
-										accessedServices,
-									),
+									columns: {
+										...serviceColumns,
+										composeId: true,
+										composeStatus: true,
+									},
+									with: { server: { columns: { name: true } } },
+									where: buildAccessFilter(compose.composeId, accessedServices),
+								},
+								libsql: {
+									columns: { ...serviceColumns, libsqlId: true },
+									with: { server: { columns: { name: true } } },
+									where: buildAccessFilter(libsql.libsqlId, accessedServices),
 								},
 								mariadb: {
-									where: buildServiceFilter(
-										mariadb.mariadbId,
-										accessedServices,
-									),
+									columns: { ...serviceColumns, mariadbId: true },
+									with: { server: { columns: { name: true } } },
+									where: buildAccessFilter(mariadb.mariadbId, accessedServices),
 								},
 								mongo: {
-									where: buildServiceFilter(mongo.mongoId, accessedServices),
+									columns: { ...serviceColumns, mongoId: true },
+									with: { server: { columns: { name: true } } },
+									where: buildAccessFilter(mongo.mongoId, accessedServices),
 								},
 								mysql: {
-									where: buildServiceFilter(mysql.mysqlId, accessedServices),
+									columns: { ...serviceColumns, mysqlId: true },
+									with: { server: { columns: { name: true } } },
+									where: buildAccessFilter(mysql.mysqlId, accessedServices),
 								},
 								postgres: {
-									where: buildServiceFilter(
+									columns: { ...serviceColumns, postgresId: true },
+									with: { server: { columns: { name: true } } },
+									where: buildAccessFilter(
 										postgres.postgresId,
 										accessedServices,
 									),
 								},
 								redis: {
-									where: buildServiceFilter(redis.redisId, accessedServices),
+									columns: { ...serviceColumns, redisId: true },
+									with: { server: { columns: { name: true } } },
+									where: buildAccessFilter(redis.redisId, accessedServices),
 								},
+							},
+						},
+						projectTags: {
+							with: {
+								tag: true,
 							},
 						},
 					},
@@ -189,15 +242,14 @@ export const projectRouter = createTRPCRouter({
 			return project;
 		}),
 	all: protectedProcedure.query(async ({ ctx }) => {
-		if (ctx.user.role === "member") {
+		if (ctx.user.role !== "owner" && ctx.user.role !== "admin") {
 			const { accessedProjects, accessedEnvironments, accessedServices } =
-				await findMemberById(ctx.user.id, ctx.session.activeOrganizationId);
+				await findMemberByUserId(ctx.user.id, ctx.session.activeOrganizationId);
 
 			if (accessedProjects.length === 0) {
 				return [];
 			}
 
-			// Build environment filter
 			const environmentFilter =
 				accessedEnvironments.length === 0
 					? sql`false`
@@ -219,7 +271,7 @@ export const projectRouter = createTRPCRouter({
 						where: environmentFilter,
 						with: {
 							applications: {
-								where: buildServiceFilter(
+								where: buildAccessFilter(
 									applications.applicationId,
 									accessedServices,
 								),
@@ -229,8 +281,16 @@ export const projectRouter = createTRPCRouter({
 									applicationStatus: true,
 								},
 							},
+							libsql: {
+								where: buildAccessFilter(libsql.libsqlId, accessedServices),
+								columns: {
+									libsqlId: true,
+									name: true,
+									applicationStatus: true,
+								},
+							},
 							mariadb: {
-								where: buildServiceFilter(mariadb.mariadbId, accessedServices),
+								where: buildAccessFilter(mariadb.mariadbId, accessedServices),
 								columns: {
 									mariadbId: true,
 									name: true,
@@ -238,7 +298,7 @@ export const projectRouter = createTRPCRouter({
 								},
 							},
 							mongo: {
-								where: buildServiceFilter(mongo.mongoId, accessedServices),
+								where: buildAccessFilter(mongo.mongoId, accessedServices),
 								columns: {
 									mongoId: true,
 									name: true,
@@ -246,7 +306,7 @@ export const projectRouter = createTRPCRouter({
 								},
 							},
 							mysql: {
-								where: buildServiceFilter(mysql.mysqlId, accessedServices),
+								where: buildAccessFilter(mysql.mysqlId, accessedServices),
 								columns: {
 									mysqlId: true,
 									name: true,
@@ -254,10 +314,7 @@ export const projectRouter = createTRPCRouter({
 								},
 							},
 							postgres: {
-								where: buildServiceFilter(
-									postgres.postgresId,
-									accessedServices,
-								),
+								where: buildAccessFilter(postgres.postgresId, accessedServices),
 								columns: {
 									postgresId: true,
 									name: true,
@@ -265,7 +322,7 @@ export const projectRouter = createTRPCRouter({
 								},
 							},
 							redis: {
-								where: buildServiceFilter(redis.redisId, accessedServices),
+								where: buildAccessFilter(redis.redisId, accessedServices),
 								columns: {
 									redisId: true,
 									name: true,
@@ -273,7 +330,7 @@ export const projectRouter = createTRPCRouter({
 								},
 							},
 							compose: {
-								where: buildServiceFilter(compose.composeId, accessedServices),
+								where: buildAccessFilter(compose.composeId, accessedServices),
 								columns: {
 									composeId: true,
 									name: true,
@@ -285,6 +342,11 @@ export const projectRouter = createTRPCRouter({
 							environmentId: true,
 							isDefault: true,
 							name: true,
+						},
+					},
+					projectTags: {
+						with: {
+							tag: true,
 						},
 					},
 				},
@@ -306,26 +368,36 @@ export const projectRouter = createTRPCRouter({
 						mariadb: {
 							columns: {
 								mariadbId: true,
+								name: true,
+								applicationStatus: true,
 							},
 						},
 						mongo: {
 							columns: {
 								mongoId: true,
+								name: true,
+								applicationStatus: true,
 							},
 						},
 						mysql: {
 							columns: {
 								mysqlId: true,
+								name: true,
+								applicationStatus: true,
 							},
 						},
 						postgres: {
 							columns: {
 								postgresId: true,
+								name: true,
+								applicationStatus: true,
 							},
 						},
 						redis: {
 							columns: {
 								redisId: true,
+								name: true,
+								applicationStatus: true,
 							},
 						},
 						compose: {
@@ -335,11 +407,23 @@ export const projectRouter = createTRPCRouter({
 								composeStatus: true,
 							},
 						},
+						libsql: {
+							columns: {
+								libsqlId: true,
+								name: true,
+								applicationStatus: true,
+							},
+						},
 					},
 					columns: {
 						name: true,
 						environmentId: true,
 						isDefault: true,
+					},
+				},
+				projectTags: {
+					with: {
+						tag: true,
 					},
 				},
 			},
@@ -348,104 +432,238 @@ export const projectRouter = createTRPCRouter({
 		});
 	}),
 
-	/** All projects with full environments and services for the admin permissions UI. Admin only. */
-	allForPermissions: adminProcedure.query(async ({ ctx }) => {
-		return await db.query.projects.findMany({
-			where: eq(projects.organizationId, ctx.session.activeOrganizationId),
-			orderBy: desc(projects.createdAt),
-			columns: {
-				projectId: true,
-				name: true,
-			},
+	reassign: adminProcedure
+		.input(
+			z.object({
+				userId: z.string().min(1),
+				projectIds: z.array(z.string().min(1)),
+				environmentIds: z.array(z.string().min(1)),
+				services: z.array(
+					z.object({
+						id: z.string().min(1),
+						type: z.enum(serviceType.enumValues),
+					}),
+				),
+			}),
+		)
+		.mutation(async ({ ctx, input }) => {
+			const result = await reassignResources({
+				organizationId: ctx.session.activeOrganizationId,
+				targetUserId: input.userId,
+				projectIds: input.projectIds,
+				environmentIds: input.environmentIds,
+				services: input.services,
+			});
+			await audit(ctx, {
+				action: "update",
+				resourceType: "project",
+				metadata: {
+					assignedTo: input.userId,
+					projectIds: input.projectIds,
+					environmentIds: input.environmentIds,
+					serviceIds: input.services.map((service) => service.id),
+				},
+			});
+			return result;
+		}),
+
+	allForPermissions: withPermission("member", "update").query(
+		async ({ ctx }) =>
+			await findOrganizationProjectTree(ctx.session.activeOrganizationId),
+	),
+
+	homeStats: protectedProcedure.query(async ({ ctx }) => {
+		const isPrivileged = ctx.user.role === "owner" || ctx.user.role === "admin";
+
+		let accessedProjects: string[] = [];
+		let accessedEnvironments: string[] = [];
+		let accessedServices: string[] = [];
+
+		if (!isPrivileged) {
+			const member = await findMemberByUserId(
+				ctx.user.id,
+				ctx.session.activeOrganizationId,
+			);
+			accessedProjects = member.accessedProjects;
+			accessedEnvironments = member.accessedEnvironments;
+			accessedServices = member.accessedServices;
+
+			if (accessedProjects.length === 0) {
+				return {
+					projects: 0,
+					environments: 0,
+					applications: 0,
+					compose: 0,
+					databases: 0,
+					services: 0,
+					status: { running: 0, error: 0, idle: 0 },
+				};
+			}
+		}
+
+		const projectIdFilter = isPrivileged
+			? eq(projects.organizationId, ctx.session.activeOrganizationId)
+			: and(
+					sql`${projects.projectId} IN (${sql.join(
+						accessedProjects.map((id) => sql`${id}`),
+						sql`, `,
+					)})`,
+					eq(projects.organizationId, ctx.session.activeOrganizationId),
+				);
+
+		const environmentFilter = isPrivileged
+			? undefined
+			: accessedEnvironments.length === 0
+				? sql`false`
+				: sql`${environments.environmentId} IN (${sql.join(
+						accessedEnvironments.map((envId) => sql`${envId}`),
+						sql`, `,
+					)})`;
+
+		const applyFilter = (col: AnyPgColumn) =>
+			isPrivileged ? undefined : buildAccessFilter(col, accessedServices);
+
+		const rows = await db.query.projects.findMany({
+			where: projectIdFilter,
+			columns: { projectId: true },
 			with: {
 				environments: {
-					columns: {
-						environmentId: true,
-						name: true,
-						isDefault: true,
-					},
+					where: environmentFilter,
+					columns: { environmentId: true },
 					with: {
 						applications: {
-							columns: {
-								applicationId: true,
-								appName: true,
-								name: true,
-								createdAt: true,
-								applicationStatus: true,
-								description: true,
-								serverId: true,
-							},
-						},
-						mariadb: {
-							columns: {
-								mariadbId: true,
-								appName: true,
-								name: true,
-								createdAt: true,
-								applicationStatus: true,
-								description: true,
-								serverId: true,
-							},
-						},
-						postgres: {
-							columns: {
-								postgresId: true,
-								appName: true,
-								name: true,
-								createdAt: true,
-								applicationStatus: true,
-								description: true,
-								serverId: true,
-							},
-						},
-						mysql: {
-							columns: {
-								mysqlId: true,
-								appName: true,
-								name: true,
-								createdAt: true,
-								applicationStatus: true,
-								description: true,
-								serverId: true,
-							},
-						},
-						mongo: {
-							columns: {
-								mongoId: true,
-								appName: true,
-								name: true,
-								createdAt: true,
-								applicationStatus: true,
-								description: true,
-								serverId: true,
-							},
-						},
-						redis: {
-							columns: {
-								redisId: true,
-								appName: true,
-								name: true,
-								createdAt: true,
-								applicationStatus: true,
-								description: true,
-								serverId: true,
-							},
+							where: applyFilter(applications.applicationId),
+							columns: { applicationStatus: true },
 						},
 						compose: {
-							columns: {
-								composeId: true,
-								appName: true,
-								name: true,
-								createdAt: true,
-								composeStatus: true,
-								description: true,
-								serverId: true,
-							},
+							where: applyFilter(compose.composeId),
+							columns: { composeStatus: true },
+						},
+						libsql: {
+							where: applyFilter(libsql.libsqlId),
+							columns: { applicationStatus: true },
+						},
+						mariadb: {
+							where: applyFilter(mariadb.mariadbId),
+							columns: { applicationStatus: true },
+						},
+						mongo: {
+							where: applyFilter(mongo.mongoId),
+							columns: { applicationStatus: true },
+						},
+						mysql: {
+							where: applyFilter(mysql.mysqlId),
+							columns: { applicationStatus: true },
+						},
+						postgres: {
+							where: applyFilter(postgres.postgresId),
+							columns: { applicationStatus: true },
+						},
+						redis: {
+							where: applyFilter(redis.redisId),
+							columns: { applicationStatus: true },
 						},
 					},
 				},
 			},
 		});
+
+		let applicationsCount = 0;
+		let composeCount = 0;
+		let databasesCount = 0;
+		let environmentsCount = 0;
+		const status = { running: 0, error: 0, idle: 0 };
+		const bump = (s?: string | null) => {
+			if (s === "done") status.running++;
+			else if (s === "error") status.error++;
+			else status.idle++;
+		};
+
+		for (const project of rows) {
+			for (const env of project.environments) {
+				environmentsCount++;
+				applicationsCount += env.applications.length;
+				composeCount += env.compose.length;
+				databasesCount +=
+					env.libsql.length +
+					env.mariadb.length +
+					env.mongo.length +
+					env.mysql.length +
+					env.postgres.length +
+					env.redis.length;
+
+				for (const a of env.applications) bump(a.applicationStatus);
+				for (const c of env.compose) bump(c.composeStatus);
+				for (const s of env.libsql) bump(s.applicationStatus);
+				for (const s of env.mariadb) bump(s.applicationStatus);
+				for (const s of env.mongo) bump(s.applicationStatus);
+				for (const s of env.mysql) bump(s.applicationStatus);
+				for (const s of env.postgres) bump(s.applicationStatus);
+				for (const s of env.redis) bump(s.applicationStatus);
+			}
+		}
+
+		return {
+			projects: rows.length,
+			environments: environmentsCount,
+			applications: applicationsCount,
+			compose: composeCount,
+			databases: databasesCount,
+			services: applicationsCount + composeCount + databasesCount,
+			status,
+		};
+	}),
+
+	onboardingStatus: protectedProcedure.query(async ({ ctx }) => {
+		const projectCountRows = await db
+			.select({ projectCount: sql<number>`count(*)::int` })
+			.from(projects)
+			.where(eq(projects.organizationId, ctx.session.activeOrganizationId));
+		const projectCount = projectCountRows[0]?.projectCount ?? 0;
+
+		const billingStatus = await getBillingStatus(ctx.user.ownerId);
+		const currentUser = await findUserById(ctx.user.id);
+
+		const isOwner = ctx.user.role === "owner";
+		const billingGatePassed = IS_CLOUD ? !billingStatus.hasActiveAccess : true;
+		const isFreshAccount = projectCount === 0 && billingGatePassed;
+		const isMidOnboarding = IS_CLOUD && !!currentUser.onboardingStep;
+		const requiresPlan = !(await hasPlanAccess(
+			ctx.user.ownerId,
+			ctx.session.activeOrganizationId,
+		));
+
+		return {
+			shouldShowOnboarding:
+				isOwner &&
+				!currentUser.onboardingCompletedAt &&
+				(isFreshAccount || isMidOnboarding),
+			onboardingStep: currentUser.onboardingStep,
+			projectCount,
+			requiresPlan,
+			planSkipped:
+				requiresPlan &&
+				!!(await findUserById(ctx.user.ownerId)).onboardingCompletedAt,
+			canSkipPlan: isOwner,
+			canManageBilling: isOwner || ctx.user.role === "admin",
+			isOwner,
+			...billingStatus,
+		};
+	}),
+
+	saveOnboardingStep: protectedProcedure
+		.input(z.object({ step: z.string().min(1).max(60) }))
+		.mutation(async ({ ctx, input }) => {
+			await updateUser(ctx.user.id, { onboardingStep: input.step });
+			return { ok: true };
+		}),
+
+	completeOnboarding: protectedProcedure.mutation(async ({ ctx }) => {
+		await updateUser(ctx.user.id, {
+			onboardingCompletedAt: new Date(),
+			onboardingStep: null,
+		});
+		return { ok: true };
 	}),
 
 	search: protectedProcedure
@@ -482,8 +700,8 @@ export const projectRouter = createTRPCRouter({
 				);
 			}
 
-			if (ctx.user.role === "member") {
-				const { accessedProjects } = await findMemberById(
+			if (ctx.user.role !== "owner" && ctx.user.role !== "admin") {
+				const { accessedProjects } = await findMemberByUserId(
 					ctx.user.id,
 					ctx.session.activeOrganizationId,
 				);
@@ -526,16 +744,10 @@ export const projectRouter = createTRPCRouter({
 		}),
 
 	remove: protectedProcedure
+		.use(requireSensitiveVerification)
 		.input(apiRemoveProject)
 		.mutation(async ({ input, ctx }) => {
 			try {
-				if (ctx.user.role === "member") {
-					await checkProjectAccess(
-						ctx.user.id,
-						"delete",
-						ctx.session.activeOrganizationId,
-					);
-				}
 				const currentProject = await findProjectById(input.projectId);
 				if (
 					currentProject.organizationId !== ctx.session.activeOrganizationId
@@ -545,8 +757,15 @@ export const projectRouter = createTRPCRouter({
 						message: "You are not authorized to delete this project",
 					});
 				}
+				await checkProjectAccess(ctx, "delete", input.projectId);
 				const deletedProject = await deleteProject(input.projectId);
 
+				await audit(ctx, {
+					action: "delete",
+					resourceType: "project",
+					resourceId: currentProject.projectId,
+					resourceName: currentProject.name,
+				});
 				return deletedProject;
 			} catch (error) {
 				throw error;
@@ -565,10 +784,36 @@ export const projectRouter = createTRPCRouter({
 						message: "You are not authorized to update this project",
 					});
 				}
+
+				if (ctx.user.role !== "owner" && ctx.user.role !== "admin") {
+					const { accessedProjects } = await findMemberByUserId(
+						ctx.user.id,
+						ctx.session.activeOrganizationId,
+					);
+					if (!accessedProjects.includes(input.projectId)) {
+						throw new TRPCError({
+							code: "UNAUTHORIZED",
+							message: "You don't have access to this project",
+						});
+					}
+				}
+
+				if (input.env !== undefined) {
+					await checkPermission(ctx, { projectEnvVars: ["write"] });
+				}
+
 				const project = await updateProjectById(input.projectId, {
 					...input,
 				});
 
+				if (project) {
+					await audit(ctx, {
+						action: "update",
+						resourceType: "project",
+						resourceId: input.projectId,
+						resourceName: project.name,
+					});
+				}
 				return project;
 			} catch (error) {
 				throw error;
@@ -587,12 +832,13 @@ export const projectRouter = createTRPCRouter({
 							id: z.string(),
 							type: z.enum([
 								"application",
-								"postgres",
+								"compose",
+								"libsql",
 								"mariadb",
 								"mongo",
 								"mysql",
+								"postgres",
 								"redis",
-								"compose",
 							]),
 						}),
 					)
@@ -602,15 +848,16 @@ export const projectRouter = createTRPCRouter({
 		)
 		.mutation(async ({ ctx, input }) => {
 			try {
-				if (ctx.user.role === "member") {
-					await checkProjectAccess(
-						ctx.user.id,
-						"create",
-						ctx.session.activeOrganizationId,
-					);
+				await checkProjectAccess(ctx, "create");
+
+				if (input.includeServices) {
+					for (const service of input.selectedServices || []) {
+						await checkServicePermissionAndAccess(ctx, service.id, {
+							service: ["read"],
+						});
+					}
 				}
 
-				// Get source project
 				const sourceEnvironment = input.duplicateInSameProject
 					? await findEnvironmentById(input.sourceEnvironmentId)
 					: null;
@@ -626,7 +873,39 @@ export const projectRouter = createTRPCRouter({
 					});
 				}
 
-				// Create new project or use existing one
+				if (
+					input.duplicateInSameProject &&
+					sourceEnvironment &&
+					ctx.user.role !== "owner" &&
+					ctx.user.role !== "admin"
+				) {
+					const { accessedProjects } = await findMemberByUserId(
+						ctx.user.id,
+						ctx.session.activeOrganizationId,
+					);
+					if (!accessedProjects.includes(sourceEnvironment.project.projectId)) {
+						throw new TRPCError({
+							code: "UNAUTHORIZED",
+							message: "You don't have access to this project",
+						});
+					}
+					await assertEnvironmentAccess(ctx, sourceEnvironment.environmentId);
+				}
+
+				for (const service of input.includeServices
+					? (input.selectedServices ?? [])
+					: []) {
+					if (service.type === "application") {
+						await assertServiceRepositoryAllowed(
+							await findApplicationById(service.id),
+						);
+					} else if (service.type === "compose") {
+						await assertServiceRepositoryAllowed(
+							await findComposeById(service.id),
+						);
+					}
+				}
+
 				const targetProject = input.duplicateInSameProject
 					? sourceEnvironment
 					: await createProject(
@@ -636,14 +915,28 @@ export const projectRouter = createTRPCRouter({
 								env: sourceEnvironment?.project.env,
 							},
 							ctx.session.activeOrganizationId,
+							ctx.user.id,
 						).then((value) => value.environment);
-
-				console.log("targetProject", targetProject);
 
 				if (input.includeServices) {
 					const servicesToDuplicate = input.selectedServices || [];
+					const restriction = await getDomainRestriction(ctx);
+					const copyLabels = (labels: Record<string, string> | null) =>
+						restriction ? stripTraefikLabels(labels) : labels;
+					const limitsOverrideReset = (await hasPermission(ctx, {
+						resourceLimits: ["override"],
+					}))
+						? {}
+						: { resourceLimitsOverride: false };
+					const composeLimitsOverrideReset =
+						"resourceLimitsOverride" in limitsOverrideReset
+							? {
+									...limitsOverrideReset,
+									overrideMemoryLimit: null,
+									overrideCpuLimit: null,
+								}
+							: {};
 
-					// Helper function to duplicate a service
 					const duplicateService = async (id: string, type: string) => {
 						switch (type) {
 							case "application": {
@@ -665,8 +958,21 @@ export const projectRouter = createTRPCRouter({
 									appName.lastIndexOf("-"),
 								);
 
+								application.labelsSwarm = copyLabels(application.labelsSwarm);
+								if (
+									restriction &&
+									previewViolation(restriction, {
+										active: true,
+										wildcard: application.previewWildcard,
+										https: application.previewHttps,
+										path: application.previewPath,
+									})
+								) {
+									application.isPreviewDeploymentsActive = false;
+								}
 								const newApplication = await createApplication({
 									...application,
+									...limitsOverrideReset,
 									appName: newAppName,
 									name: input.duplicateInSameProject
 										? `${application.name} (copy)`
@@ -675,6 +981,7 @@ export const projectRouter = createTRPCRouter({
 								});
 
 								for (const domain of domains) {
+									if (!isDomainAllowed(restriction, domain)) continue;
 									const { domainId, ...rest } = domain;
 									await createDomain({
 										...rest,
@@ -692,7 +999,11 @@ export const projectRouter = createTRPCRouter({
 								}
 
 								for (const mount of mounts) {
-									const { mountId, ...rest } = mount;
+									const { mountId, ...rest } = renameVolumeForDuplicate(
+										mount,
+										appName,
+										newApplication.appName,
+									);
 									await createMount({
 										...rest,
 										serviceId: newApplication.applicationId,
@@ -716,189 +1027,7 @@ export const projectRouter = createTRPCRouter({
 									});
 								}
 
-								for (const previewDeployment of previewDeployments) {
-									const { previewDeploymentId, ...rest } = previewDeployment;
-									await createPreviewDeployment({
-										...rest,
-										applicationId: newApplication.applicationId,
-										domainId: undefined,
-									});
-								}
-
-								break;
-							}
-							case "postgres": {
-								const { postgresId, mounts, backups, appName, ...postgres } =
-									await findPostgresById(id);
-
-								const newAppName = appName.substring(
-									0,
-									appName.lastIndexOf("-"),
-								);
-
-								const newPostgres = await createPostgres({
-									...postgres,
-									appName: newAppName,
-									name: input.duplicateInSameProject
-										? `${postgres.name} (copy)`
-										: postgres.name,
-									environmentId: targetProject?.environmentId || "",
-								});
-
-								for (const mount of mounts) {
-									const { mountId, ...rest } = mount;
-									await createMount({
-										...rest,
-										serviceId: newPostgres.postgresId,
-										serviceType: "postgres",
-									});
-								}
-
-								for (const backup of backups) {
-									const { backupId, appName: _appName, ...rest } = backup;
-									await createBackup({
-										...rest,
-										postgresId: newPostgres.postgresId,
-									});
-								}
-								break;
-							}
-							case "mariadb": {
-								const { mariadbId, mounts, backups, appName, ...mariadb } =
-									await findMariadbById(id);
-
-								const newAppName = appName.substring(
-									0,
-									appName.lastIndexOf("-"),
-								);
-
-								const newMariadb = await createMariadb({
-									...mariadb,
-									appName: newAppName,
-									name: input.duplicateInSameProject
-										? `${mariadb.name} (copy)`
-										: mariadb.name,
-									environmentId: targetProject?.environmentId || "",
-								});
-
-								for (const mount of mounts) {
-									const { mountId, ...rest } = mount;
-									await createMount({
-										...rest,
-										serviceId: newMariadb.mariadbId,
-										serviceType: "mariadb",
-									});
-								}
-
-								for (const backup of backups) {
-									const { backupId, appName: _appName, ...rest } = backup;
-									await createBackup({
-										...rest,
-										mariadbId: newMariadb.mariadbId,
-									});
-								}
-								break;
-							}
-							case "mongo": {
-								const { mongoId, mounts, backups, appName, ...mongo } =
-									await findMongoById(id);
-
-								const newAppName = appName.substring(
-									0,
-									appName.lastIndexOf("-"),
-								);
-
-								const newMongo = await createMongo({
-									...mongo,
-									appName: newAppName,
-									name: input.duplicateInSameProject
-										? `${mongo.name} (copy)`
-										: mongo.name,
-									environmentId: targetProject?.environmentId || "",
-								});
-
-								for (const mount of mounts) {
-									const { mountId, ...rest } = mount;
-									await createMount({
-										...rest,
-										serviceId: newMongo.mongoId,
-										serviceType: "mongo",
-									});
-								}
-
-								for (const backup of backups) {
-									const { backupId, appName: _appName, ...rest } = backup;
-									await createBackup({
-										...rest,
-										mongoId: newMongo.mongoId,
-									});
-								}
-								break;
-							}
-							case "mysql": {
-								const { mysqlId, mounts, backups, appName, ...mysql } =
-									await findMySqlById(id);
-
-								const newAppName = appName.substring(
-									0,
-									appName.lastIndexOf("-"),
-								);
-
-								const newMysql = await createMysql({
-									...mysql,
-									appName: newAppName,
-									name: input.duplicateInSameProject
-										? `${mysql.name} (copy)`
-										: mysql.name,
-									environmentId: targetProject?.environmentId || "",
-								});
-
-								for (const mount of mounts) {
-									const { mountId, ...rest } = mount;
-									await createMount({
-										...rest,
-										serviceId: newMysql.mysqlId,
-										serviceType: "mysql",
-									});
-								}
-
-								for (const backup of backups) {
-									const { backupId, appName: _appName, ...rest } = backup;
-									await createBackup({
-										...rest,
-										mysqlId: newMysql.mysqlId,
-									});
-								}
-								break;
-							}
-							case "redis": {
-								const { redisId, mounts, appName, ...redis } =
-									await findRedisById(id);
-
-								const newAppName = appName.substring(
-									0,
-									appName.lastIndexOf("-"),
-								);
-
-								const newRedis = await createRedis({
-									...redis,
-									appName: newAppName,
-									name: input.duplicateInSameProject
-										? `${redis.name} (copy)`
-										: redis.name,
-									environmentId: targetProject?.environmentId || "",
-								});
-
-								for (const mount of mounts) {
-									const { mountId, ...rest } = mount;
-									await createMount({
-										...rest,
-										serviceId: newRedis.redisId,
-										serviceType: "redis",
-									});
-								}
-
-								break;
+								return newApplication.applicationId;
 							}
 							case "compose": {
 								const {
@@ -917,6 +1046,7 @@ export const projectRouter = createTRPCRouter({
 
 								const newCompose = await createCompose({
 									...compose,
+									...composeLimitsOverrideReset,
 									appName: newAppName,
 									name: input.duplicateInSameProject
 										? `${compose.name} (copy)`
@@ -925,7 +1055,11 @@ export const projectRouter = createTRPCRouter({
 								});
 
 								for (const mount of mounts) {
-									const { mountId, ...rest } = mount;
+									const { mountId, ...rest } = renameVolumeForDuplicate(
+										mount,
+										appName,
+										newCompose.appName,
+									);
 									await createMount({
 										...rest,
 										serviceId: newCompose.composeId,
@@ -934,6 +1068,7 @@ export const projectRouter = createTRPCRouter({
 								}
 
 								for (const domain of domains) {
+									if (!isDomainAllowed(restriction, domain)) continue;
 									const { domainId, ...rest } = domain;
 									await createDomain({
 										...rest,
@@ -942,25 +1077,272 @@ export const projectRouter = createTRPCRouter({
 									});
 								}
 
-								break;
+								return newCompose.composeId;
+							}
+							case "libsql": {
+								const { libsqlId, mounts, appName, ...libsql } =
+									await findLibsqlById(id);
+
+								const newAppName = appName.substring(
+									0,
+									appName.lastIndexOf("-"),
+								);
+
+								libsql.labelsSwarm = copyLabels(libsql.labelsSwarm);
+								const newLibsql = await createLibsql({
+									...libsql,
+									...limitsOverrideReset,
+									appName: newAppName,
+									name: input.duplicateInSameProject
+										? `${libsql.name} (copy)`
+										: libsql.name,
+									environmentId: targetProject?.environmentId || "",
+								});
+
+								for (const mount of mounts) {
+									const { mountId, ...rest } = renameVolumeForDuplicate(
+										mount,
+										appName,
+										newLibsql.appName,
+									);
+									await createMount({
+										...rest,
+										serviceId: newLibsql.libsqlId,
+										serviceType: "libsql",
+									});
+								}
+
+								return newLibsql.libsqlId;
+							}
+							case "mariadb": {
+								const { mariadbId, mounts, backups, appName, ...mariadb } =
+									await findMariadbById(id);
+
+								const newAppName = appName.substring(
+									0,
+									appName.lastIndexOf("-"),
+								);
+
+								mariadb.labelsSwarm = copyLabels(mariadb.labelsSwarm);
+								const newMariadb = await createMariadb({
+									...mariadb,
+									...limitsOverrideReset,
+									appName: newAppName,
+									name: input.duplicateInSameProject
+										? `${mariadb.name} (copy)`
+										: mariadb.name,
+									environmentId: targetProject?.environmentId || "",
+								});
+
+								for (const mount of mounts) {
+									const { mountId, ...rest } = renameVolumeForDuplicate(
+										mount,
+										appName,
+										newMariadb.appName,
+									);
+									await createMount({
+										...rest,
+										serviceId: newMariadb.mariadbId,
+										serviceType: "mariadb",
+									});
+								}
+
+								for (const backup of backups) {
+									const { backupId, appName: _appName, ...rest } = backup;
+									await createBackup({
+										...rest,
+										mariadbId: newMariadb.mariadbId,
+									});
+								}
+								return newMariadb.mariadbId;
+							}
+							case "mongo": {
+								const { mongoId, mounts, backups, appName, ...mongo } =
+									await findMongoById(id);
+
+								const newAppName = appName.substring(
+									0,
+									appName.lastIndexOf("-"),
+								);
+
+								mongo.labelsSwarm = copyLabels(mongo.labelsSwarm);
+								const newMongo = await createMongo({
+									...mongo,
+									...limitsOverrideReset,
+									appName: newAppName,
+									name: input.duplicateInSameProject
+										? `${mongo.name} (copy)`
+										: mongo.name,
+									environmentId: targetProject?.environmentId || "",
+								});
+
+								for (const mount of mounts) {
+									const { mountId, ...rest } = renameVolumeForDuplicate(
+										mount,
+										appName,
+										newMongo.appName,
+									);
+									await createMount({
+										...rest,
+										serviceId: newMongo.mongoId,
+										serviceType: "mongo",
+									});
+								}
+
+								for (const backup of backups) {
+									const { backupId, appName: _appName, ...rest } = backup;
+									await createBackup({
+										...rest,
+										mongoId: newMongo.mongoId,
+									});
+								}
+								return newMongo.mongoId;
+							}
+							case "mysql": {
+								const { mysqlId, mounts, backups, appName, ...mysql } =
+									await findMySqlById(id);
+
+								const newAppName = appName.substring(
+									0,
+									appName.lastIndexOf("-"),
+								);
+
+								mysql.labelsSwarm = copyLabels(mysql.labelsSwarm);
+								const newMysql = await createMysql({
+									...mysql,
+									...limitsOverrideReset,
+									appName: newAppName,
+									name: input.duplicateInSameProject
+										? `${mysql.name} (copy)`
+										: mysql.name,
+									environmentId: targetProject?.environmentId || "",
+								});
+
+								for (const mount of mounts) {
+									const { mountId, ...rest } = renameVolumeForDuplicate(
+										mount,
+										appName,
+										newMysql.appName,
+									);
+									await createMount({
+										...rest,
+										serviceId: newMysql.mysqlId,
+										serviceType: "mysql",
+									});
+								}
+
+								for (const backup of backups) {
+									const { backupId, appName: _appName, ...rest } = backup;
+									await createBackup({
+										...rest,
+										mysqlId: newMysql.mysqlId,
+									});
+								}
+								return newMysql.mysqlId;
+							}
+							case "postgres": {
+								const { postgresId, mounts, backups, appName, ...postgres } =
+									await findPostgresById(id);
+
+								const newAppName = appName.substring(
+									0,
+									appName.lastIndexOf("-"),
+								);
+
+								postgres.labelsSwarm = copyLabels(postgres.labelsSwarm);
+								const newPostgres = await createPostgres({
+									...postgres,
+									...limitsOverrideReset,
+									appName: newAppName,
+									name: input.duplicateInSameProject
+										? `${postgres.name} (copy)`
+										: postgres.name,
+									environmentId: targetProject?.environmentId || "",
+								});
+
+								for (const mount of mounts) {
+									const { mountId, ...rest } = renameVolumeForDuplicate(
+										mount,
+										appName,
+										newPostgres.appName,
+									);
+									await createMount({
+										...rest,
+										serviceId: newPostgres.postgresId,
+										serviceType: "postgres",
+									});
+								}
+
+								for (const backup of backups) {
+									const { backupId, appName: _appName, ...rest } = backup;
+									await createBackup({
+										...rest,
+										postgresId: newPostgres.postgresId,
+									});
+								}
+								return newPostgres.postgresId;
+							}
+							case "redis": {
+								const { redisId, mounts, appName, ...redis } =
+									await findRedisById(id);
+
+								const newAppName = appName.substring(
+									0,
+									appName.lastIndexOf("-"),
+								);
+
+								redis.labelsSwarm = copyLabels(redis.labelsSwarm);
+								const newRedis = await createRedis({
+									...redis,
+									...limitsOverrideReset,
+									appName: newAppName,
+									name: input.duplicateInSameProject
+										? `${redis.name} (copy)`
+										: redis.name,
+									environmentId: targetProject?.environmentId || "",
+								});
+
+								for (const mount of mounts) {
+									const { mountId, ...rest } = renameVolumeForDuplicate(
+										mount,
+										appName,
+										newRedis.appName,
+									);
+									await createMount({
+										...rest,
+										serviceId: newRedis.redisId,
+										serviceType: "redis",
+									});
+								}
+
+								return newRedis.redisId;
 							}
 						}
 					};
 
-					// Duplicate selected services
 					for (const service of servicesToDuplicate) {
-						await duplicateService(service.id, service.type);
+						const duplicatedId = await duplicateService(
+							service.id,
+							service.type,
+						);
+						if (duplicatedId) {
+							await addNewService(ctx, duplicatedId);
+						}
 					}
 				}
 
-				if (!input.duplicateInSameProject && ctx.user.role === "member") {
-					await addNewProject(
-						ctx.user.id,
-						targetProject?.projectId || "",
-						ctx.session.activeOrganizationId,
-					);
+				if (!input.duplicateInSameProject) {
+					await addNewProject(ctx, targetProject?.projectId || "");
+					await addNewEnvironment(ctx, targetProject?.environmentId || "");
 				}
 
+				await audit(ctx, {
+					action: "create",
+					resourceType: "project",
+					resourceId: targetProject?.projectId || "",
+					resourceName: input.name,
+					metadata: { duplicatedFrom: input.sourceEnvironmentId },
+				});
 				return targetProject;
 			} catch (error) {
 				throw new TRPCError({
@@ -972,14 +1354,11 @@ export const projectRouter = createTRPCRouter({
 		}),
 });
 
-function buildServiceFilter(
-	fieldName: AnyPgColumn,
-	accessedServices: string[],
-) {
-	return accessedServices.length === 0
+function buildAccessFilter(fieldName: AnyPgColumn, accessedIds: string[]) {
+	return accessedIds.length === 0
 		? sql`false`
 		: sql`${fieldName} IN (${sql.join(
-				accessedServices.map((serviceId) => sql`${serviceId}`),
+				accessedIds.map((serviceId) => sql`${serviceId}`),
 				sql`, `,
 			)})`;
 }

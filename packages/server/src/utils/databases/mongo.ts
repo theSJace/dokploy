@@ -1,36 +1,38 @@
+import { calculateServiceResources } from "@dokploy/server/services/resource-limit-profile";
 import type { InferResultType } from "@dokploy/server/types/with";
 import type { CreateServiceOptions } from "dockerode";
+import { resolveServiceNetworks } from "../../services/network";
+import { buildDokployLabels } from "../docker/dokploy-labels";
 import {
-	calculateResources,
 	generateBindMounts,
 	generateConfigContainer,
 	generateFileMounts,
+	generateShmMount,
 	generateVolumeMounts,
 	prepareEnvironmentVariables,
 } from "../docker/utils";
 import { getRemoteDocker } from "../servers/remote-docker";
+import { withResolvedVaultRefs } from "../vault";
 
 export type MongoNested = InferResultType<
 	"mongo",
 	{ mounts: true; environment: { with: { project: true } } }
 >;
 
-export const buildMongo = async (mongo: MongoNested) => {
+export const buildMongo = async (rawMongo: MongoNested) => {
+	const mongo = await withResolvedVaultRefs(rawMongo);
 	const {
 		appName,
 		env,
 		externalPort,
 		dockerImage,
-		memoryLimit,
-		memoryReservation,
-		cpuLimit,
-		cpuReservation,
 		databaseUser,
 		databasePassword,
 		command,
 		args,
 		mounts,
 		replicaSets,
+		shmSize,
 	} = mongo;
 
 	const startupScript = `
@@ -40,13 +42,12 @@ ${
 		? `
 mongod --port 27017 --replSet rs0 --bind_ip_all &
 MONGOD_PID=$!
+trap 'kill -TERM $MONGOD_PID 2>/dev/null; wait $MONGOD_PID; exit 0' TERM INT
 
-# Wait for MongoDB to be ready
 while ! mongosh --eval "db.adminCommand('ping')" > /dev/null 2>&1; do
 	sleep 2
 done
 
-# Check if replica set is already initialized
 REPLICA_STATUS=$(mongosh --quiet --eval "rs.status().ok || 0")
 
 if [ "$REPLICA_STATUS" != "1" ]; then
@@ -57,12 +58,10 @@ if [ "$REPLICA_STATUS" != "1" ]; then
 		members: [{ _id: 0, host: "${appName}:27017", priority: 1 }]
 	});
 
-    // Wait for the replica set to initialize
 	while (!rs.isMaster().ismaster) {
 		sleep(1000);
 	}
 
-    // Create root user after replica set is initialized and we are primary
 	db.getSiblingDB("admin").createUser({
 		user: "${databaseUser}",
 		pwd: "${databasePassword}",
@@ -77,11 +76,13 @@ fi
 		: ""
 }
 
-${command ?? "wait $MONGOD_PID"}`;
+${command?.trim() || "wait $MONGOD_PID"}`;
 
 	const defaultMongoEnv = `MONGO_INITDB_ROOT_USERNAME="${databaseUser}"\nMONGO_INITDB_ROOT_PASSWORD="${databasePassword}"${replicaSets ? "\nMONGO_INITDB_DATABASE=admin" : ""}${
 		env ? `\n${env}` : ""
 	}`;
+
+	const resolvedNetworks = await resolveServiceNetworks(mongo);
 
 	const {
 		HealthCheck,
@@ -91,18 +92,13 @@ ${command ?? "wait $MONGOD_PID"}`;
 		Mode,
 		RollbackConfig,
 		UpdateConfig,
-		Networks,
 		StopGracePeriod,
 		EndpointSpec,
 		Ulimits,
+		LogDriver,
 	} = generateConfigContainer(mongo);
 
-	const resources = calculateResources({
-		memoryLimit,
-		memoryReservation,
-		cpuLimit,
-		cpuReservation,
-	});
+	const resources = await calculateServiceResources(mongo, "mongo");
 
 	const envVariables = prepareEnvironmentVariables(
 		defaultMongoEnv,
@@ -122,7 +118,16 @@ ${command ?? "wait $MONGOD_PID"}`;
 				HealthCheck,
 				Image: dockerImage,
 				Env: envVariables,
-				Mounts: [...volumesMount, ...bindsMount, ...filesMount],
+				Mounts: [
+					...volumesMount,
+					...bindsMount,
+					...filesMount,
+					...generateShmMount(shmSize, [
+						...volumesMount,
+						...bindsMount,
+						...filesMount,
+					]),
+				],
 				...(StopGracePeriod !== null &&
 					StopGracePeriod !== undefined && { StopGracePeriod }),
 				...(replicaSets
@@ -141,9 +146,21 @@ ${command ?? "wait $MONGOD_PID"}`;
 						Args: args,
 					}),
 				...(Ulimits && { Ulimits }),
-				Labels,
+				Labels: {
+					...Labels,
+					...buildDokployLabels({
+						organizationId: mongo.environment.project.organizationId,
+						projectId: mongo.environment.projectId,
+						projectName: mongo.environment.project.name,
+						environmentId: mongo.environmentId,
+						environmentName: mongo.environment.name,
+						applicationId: mongo.mongoId,
+						applicationName: mongo.name,
+					}),
+				},
 			},
-			Networks,
+			...(LogDriver && { LogDriver }),
+			Networks: resolvedNetworks,
 			RestartPolicy,
 			Placement,
 			Resources: {
@@ -167,7 +184,11 @@ ${command ?? "wait $MONGOD_PID"}`;
 							]
 						: [],
 				},
-		UpdateConfig,
+		UpdateConfig: mongo.updateConfigSwarm ?? {
+			Parallelism: 1,
+			Order: "stop-first" as const,
+			FailureAction: "rollback" as const,
+		},
 	};
 
 	try {

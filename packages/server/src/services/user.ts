@@ -1,7 +1,17 @@
 import { db } from "@dokploy/server/db";
-import { apikey, member, user } from "@dokploy/server/db/schema";
+import {
+	account,
+	apikey,
+	invitation,
+	member,
+	passkey,
+	user,
+} from "@dokploy/server/db/schema";
 import { TRPCError } from "@trpc/server";
-import { and, eq } from "drizzle-orm";
+import * as bcrypt from "bcrypt";
+import { and, desc, eq, gt, sql } from "drizzle-orm";
+import { IS_CLOUD } from "../constants";
+import type { ApiKeyAccess } from "../lib/api-key-access";
 import { auth } from "../lib/auth";
 
 export type User = typeof user.$inferSelect;
@@ -89,7 +99,7 @@ export const canPerformAccessService = async (
 	return false;
 };
 
-export const canPeformDeleteService = async (
+export const canPerformDeleteService = async (
 	userId: string,
 	serviceId: string,
 	organizationId: string,
@@ -215,7 +225,7 @@ export const checkServiceAccess = async (
 			);
 			break;
 		case "delete":
-			hasPermission = await canPeformDeleteService(
+			hasPermission = await canPerformDeleteService(
 				userId,
 				serviceId,
 				organizationId,
@@ -389,6 +399,108 @@ export const findMemberById = async (
 	return result;
 };
 
+export const findPasskeysByUserId = async (userId: string) => {
+	return db.query.passkey.findMany({
+		where: eq(passkey.userId, userId),
+		columns: {
+			id: true,
+			name: true,
+			deviceType: true,
+			backedUp: true,
+			createdAt: true,
+			aaguid: true,
+		},
+		orderBy: [desc(passkey.createdAt)],
+	});
+};
+
+export const createOrganizationUserWithCredentials = async ({
+	organizationId,
+	email,
+	password,
+	role,
+}: {
+	organizationId: string;
+	email: string;
+	password: string;
+	role: string;
+}) => {
+	const normalizedEmail = email.trim().toLowerCase();
+	const now = new Date();
+
+	return await db.transaction(async (tx) => {
+		const existingUser = await tx.query.user.findFirst({
+			where: eq(user.email, normalizedEmail),
+			columns: {
+				id: true,
+			},
+		});
+
+		if (existingUser) {
+			throw new TRPCError({
+				code: "BAD_REQUEST",
+				message:
+					"This email already has an account. Use the invitation link flow for existing users.",
+			});
+		}
+
+		const createdUser = await tx
+			.insert(user)
+			.values({
+				email: normalizedEmail,
+				emailVerified: true,
+				updatedAt: now,
+			})
+			.returning({
+				id: user.id,
+				email: user.email,
+			})
+			.then((res) => res[0]);
+
+		if (!createdUser) {
+			throw new TRPCError({
+				code: "INTERNAL_SERVER_ERROR",
+				message: "Failed to create user",
+			});
+		}
+
+		await tx.insert(account).values({
+			userId: createdUser.id,
+			providerId: "credential",
+			password: bcrypt.hashSync(password, 10),
+			createdAt: now,
+			updatedAt: now,
+		});
+
+		await tx.insert(member).values({
+			organizationId,
+			userId: createdUser.id,
+			role,
+			createdAt: now,
+			isDefault: true,
+		});
+
+		await tx
+			.update(invitation)
+			.set({
+				status: "canceled",
+			})
+			.where(
+				and(
+					eq(invitation.organizationId, organizationId),
+					eq(invitation.email, normalizedEmail),
+					eq(invitation.status, "pending"),
+				),
+			);
+
+		return {
+			userId: createdUser.id,
+			email: createdUser.email,
+			role,
+		};
+	});
+};
+
 export const updateUser = async (userId: string, userData: Partial<User>) => {
 	// Validate email if it's being updated
 	if (userData.email !== undefined) {
@@ -400,6 +512,23 @@ export const updateUser = async (userId: string, userData: Partial<User>) => {
 		const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 		if (!emailRegex.test(userData.email)) {
 			throw new Error("Please enter a valid email address");
+		}
+
+		const current = await db.query.user.findFirst({
+			where: eq(user.id, userId),
+			columns: { email: true },
+		});
+		if (current?.email !== userData.email) {
+			const pendingInvitation = await db.query.invitation.findFirst({
+				where: and(
+					eq(sql`lower(${invitation.email})`, userData.email.toLowerCase()),
+					eq(invitation.status, "pending"),
+					gt(invitation.expiresAt, new Date()),
+				),
+			});
+			if (pendingInvitation) {
+				throw new Error("This email address can't be used");
+			}
 		}
 	}
 
@@ -415,6 +544,25 @@ export const updateUser = async (userId: string, userData: Partial<User>) => {
 	return userResult;
 };
 
+export const CLOUD_API_KEY_RATE_LIMIT = {
+	timeWindow: 60 * 1000,
+	max: 300,
+};
+
+const resolveApiKeyRateLimit = (input: {
+	rateLimitEnabled?: boolean;
+	rateLimitTimeWindow?: number;
+	rateLimitMax?: number;
+}) => {
+	if (!IS_CLOUD) return input;
+
+	return {
+		rateLimitEnabled: true,
+		rateLimitTimeWindow: CLOUD_API_KEY_RATE_LIMIT.timeWindow,
+		rateLimitMax: CLOUD_API_KEY_RATE_LIMIT.max,
+	};
+};
+
 export const createApiKey = async (
 	userId: string,
 	input: {
@@ -424,6 +572,7 @@ export const createApiKey = async (
 		metadata: {
 			organizationId: string;
 		};
+		access?: ApiKeyAccess;
 		rateLimitEnabled?: boolean;
 		rateLimitTimeWindow?: number;
 		rateLimitMax?: number;
@@ -432,14 +581,15 @@ export const createApiKey = async (
 		refillInterval?: number;
 	},
 ) => {
-	const apiKey = await auth.createApiKey({
+	const rateLimit = resolveApiKeyRateLimit(input);
+	const result = await auth.createApiKey({
 		body: {
 			name: input.name,
 			expiresIn: input.expiresIn,
 			prefix: input.prefix,
-			rateLimitEnabled: input.rateLimitEnabled,
-			rateLimitTimeWindow: input.rateLimitTimeWindow,
-			rateLimitMax: input.rateLimitMax,
+			rateLimitEnabled: rateLimit.rateLimitEnabled,
+			rateLimitTimeWindow: rateLimit.rateLimitTimeWindow,
+			rateLimitMax: rateLimit.rateLimitMax,
 			remaining: input.remaining,
 			refillAmount: input.refillAmount,
 			refillInterval: input.refillInterval,
@@ -452,8 +602,20 @@ export const createApiKey = async (
 			.update(apikey)
 			.set({
 				metadata: JSON.stringify(input.metadata),
+				access: input.access,
 			})
-			.where(eq(apikey.id, apiKey.id));
+			.where(eq(apikey.id, result.id));
 	}
-	return apiKey;
+
+	return result;
+};
+
+export const findCredentialAccount = async (userId: string) => {
+	return db.query.account.findFirst({
+		where: and(
+			eq(account.userId, userId),
+			eq(account.providerId, "credential"),
+		),
+		columns: { id: true, password: true },
+	});
 };

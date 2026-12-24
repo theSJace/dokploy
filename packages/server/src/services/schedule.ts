@@ -1,8 +1,9 @@
 import path from "node:path";
 import { TRPCError } from "@trpc/server";
 import { eq } from "drizzle-orm";
+import { quote } from "shell-quote";
 import type { z } from "zod";
-import { paths } from "../constants";
+import { IS_CLOUD, paths } from "../constants";
 import { db } from "../db";
 import type {
 	createScheduleSchema,
@@ -11,8 +12,80 @@ import type {
 import { type Schedule, schedules } from "../db/schema/schedule";
 import { encodeBase64 } from "../utils/docker/utils";
 import { execAsync, execAsyncRemote } from "../utils/process/execAsync";
+import { findMemberByUserId } from "./permission";
+import { findServerById } from "./server";
 
 export type ScheduleExtended = Awaited<ReturnType<typeof findScheduleById>>;
+
+// Host-level schedules (server / dokploy-server) run their script as root on the
+// host and must stay restricted to owners/admins, regardless of whether the
+// request is also tied to a service. Attaching an accessible applicationId must
+// not downgrade this to a service-access check.
+export const assertHostScheduleAccess = async (
+	ctx: { user: { id: string }; session: { activeOrganizationId: string } },
+	scheduleType: Schedule["scheduleType"] | null | undefined,
+	serverId: string | null | undefined,
+) => {
+	if (scheduleType !== "server" && scheduleType !== "dokploy-server") return;
+
+	if (scheduleType === "dokploy-server" && IS_CLOUD) {
+		throw new TRPCError({
+			code: "FORBIDDEN",
+			message: "Host-level schedules are not available in the cloud version.",
+		});
+	}
+
+	const member = await findMemberByUserId(
+		ctx.user.id,
+		ctx.session.activeOrganizationId,
+	);
+	if (member.role !== "owner" && member.role !== "admin") {
+		throw new TRPCError({
+			code: "FORBIDDEN",
+			message: "Only owners and admins can manage server-level schedules.",
+		});
+	}
+
+	if (scheduleType === "server" && serverId) {
+		const targetServer = await findServerById(serverId);
+		if (targetServer.organizationId !== ctx.session.activeOrganizationId) {
+			throw new TRPCError({
+				code: "UNAUTHORIZED",
+				message: "You don't have access to this server.",
+			});
+		}
+	}
+};
+
+type ScheduleTarget = Pick<
+	Partial<Schedule>,
+	"scheduleType" | "applicationId" | "composeId" | "serverId"
+>;
+
+export const getScheduleServiceId = (schedule: ScheduleTarget) => {
+	if (schedule.scheduleType === "application") return schedule.applicationId;
+	if (schedule.scheduleType === "compose") return schedule.composeId;
+	return null;
+};
+
+// runCommand picks its target from scheduleType, so any other id on the row
+// would be stored unchecked.
+export const assertScheduleTarget = (input: ScheduleTarget) => {
+	const scheduleType = input.scheduleType ?? "application";
+	const named = (["application", "compose", "server"] as const).filter(
+		(type) => input[`${type}Id`],
+	);
+	const expected = scheduleType === "dokploy-server" ? [] : [scheduleType];
+	if (named.join() !== expected.join()) {
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message:
+				scheduleType === "dokploy-server"
+					? "A dokploy-server schedule cannot target a service or server"
+					: `This ${scheduleType} schedule must target exactly one ${scheduleType}`,
+		});
+	}
+};
 
 export const createSchedule = async (
 	input: z.infer<typeof createScheduleSchema>,
@@ -39,6 +112,11 @@ export const findScheduleById = async (scheduleId: string) => {
 		where: eq(schedules.scheduleId, scheduleId),
 		with: {
 			application: {
+				columns: {
+					applicationId: true,
+					appName: true,
+					serverId: true,
+				},
 				with: {
 					environment: {
 						with: {
@@ -85,6 +163,9 @@ export const findScheduleOrganizationId = async (scheduleId: string) => {
 	if (schedule?.server) {
 		return schedule?.server?.organization?.id;
 	}
+	if (schedule?.organizationId) {
+		return schedule.organizationId;
+	}
 	return null;
 };
 
@@ -97,7 +178,7 @@ export const deleteSchedule = async (scheduleId: string) => {
 	const { SCHEDULES_PATH } = paths(!!serverId);
 
 	const fullPath = path.join(SCHEDULES_PATH, schedule?.appName || "");
-	const command = `rm -rf ${fullPath}`;
+	const command = `rm -rf ${quote([fullPath])}`;
 	if (serverId) {
 		await execAsyncRemote(serverId, command);
 	} else {
@@ -153,12 +234,14 @@ const handleScript = async (schedule: Schedule) => {
 ${schedule?.script || ""}`;
 
 	const encodedContent = encodeBase64(scriptWithPid);
+	const dir = quote([fullPath]);
+	const file = quote([path.join(fullPath, "script.sh")]);
 	const script = `
-	 	 mkdir -p ${fullPath}
-	 	 rm -f ${fullPath}/script.sh
-		 touch ${fullPath}/script.sh
-		 chmod +x ${fullPath}/script.sh
-		 echo "${encodedContent}" | base64 -d > ${fullPath}/script.sh
+	 	 mkdir -p ${dir}
+	 	 rm -f ${file}
+		 touch ${file}
+		 chmod +x ${file}
+		 echo "${encodedContent}" | base64 -d > ${file}
 	`;
 
 	if (schedule?.scheduleType === "dokploy-server") {

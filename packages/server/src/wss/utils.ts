@@ -1,7 +1,6 @@
 import os from "node:os";
 import path from "node:path";
 import { paths } from "@dokploy/server/constants";
-import { publicIpv4, publicIpv6 } from "public-ip";
 
 export const getShell = () => {
 	switch (os.platform()) {
@@ -18,7 +17,7 @@ export const getPublicIpWithFallback = async () => {
 	// @ts-ignore
 	let ip = null;
 	try {
-		ip = await publicIpv4();
+		ip = await (await import("public-ip")).publicIpv4();
 	} catch (error) {
 		console.log(
 			"Error obtaining public IPv4 address, falling back to IPv6",
@@ -26,7 +25,7 @@ export const getPublicIpWithFallback = async () => {
 			error.message,
 		);
 		try {
-			ip = await publicIpv6();
+			ip = await (await import("public-ip")).publicIpv6();
 		} catch (error) {
 			// @ts-ignore
 			console.error("Error obtaining public IPv6 address", error.message);
@@ -40,6 +39,10 @@ export const readValidDirectory = (
 	directory: string,
 	serverId?: string | null,
 ) => {
+	if (!/^[\w/. :[\]+@~(),=%-]{1,500}$/.test(directory)) {
+		return false;
+	}
+
 	const { BASE_PATH } = paths(!!serverId);
 
 	const resolvedBase = path.resolve(BASE_PATH);

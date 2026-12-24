@@ -5,26 +5,23 @@ import {
 	buildAppName,
 	postgres,
 } from "@dokploy/server/db/schema";
+import { resolveServiceResources } from "@dokploy/server/services/resource-limit-profile";
 import { generatePassword } from "@dokploy/server/templates";
+import { getPostgresDataPath } from "@dokploy/server/utils/databases/mount-path";
 import { buildPostgres } from "@dokploy/server/utils/databases/postgres";
-import { pullImage } from "@dokploy/server/utils/docker/utils";
+import {
+	pullImage,
+	waitForSwarmServiceConvergence,
+} from "@dokploy/server/utils/docker/utils";
 import { execAsyncRemote } from "@dokploy/server/utils/process/execAsync";
 import { TRPCError } from "@trpc/server";
 import { eq, getTableColumns } from "drizzle-orm";
+import { quote } from "shell-quote";
 import type { z } from "zod";
 import { validUniqueServerAppName } from "./project";
 
 export function getMountPath(dockerImage: string): string {
-	const versionMatch = dockerImage.match(/postgres:(\d+)/);
-
-	if (versionMatch?.[1]) {
-		const version = Number.parseInt(versionMatch[1], 10);
-		if (version >= 18) {
-			// PostgreSQL 18+ uses /var/lib/postgresql/{version}/docker as the default PGDATA
-			return `/var/lib/postgresql/${version}/docker`;
-		}
-	}
-	return "/var/lib/postgresql/data";
+	return getPostgresDataPath(dockerImage);
 }
 
 export type Postgres = typeof postgres.$inferSelect;
@@ -76,7 +73,13 @@ export const findPostgresById = async (postgresId: string) => {
 			server: true,
 			backups: {
 				with: {
-					destination: true,
+					destination: {
+						columns: {
+							accessKey: false,
+							secretAccessKey: false,
+							encryptionKey: false,
+						},
+					},
 					deployments: true,
 				},
 			},
@@ -150,7 +153,7 @@ export const deployPostgres = async (
 		if (postgres.serverId) {
 			await execAsyncRemote(
 				postgres.serverId,
-				`docker pull ${postgres.dockerImage}`,
+				`docker pull ${quote([postgres.dockerImage])}`,
 				onData,
 			);
 		} else {
@@ -158,6 +161,12 @@ export const deployPostgres = async (
 		}
 
 		await buildPostgres(postgres);
+		for (const line of (await resolveServiceResources(postgres, "postgres"))
+			.adjustments) {
+			onData?.(line);
+		}
+
+		await waitForSwarmServiceConvergence(postgres.appName, postgres.serverId);
 
 		await updatePostgresById(postgresId, {
 			applicationStatus: "done",

@@ -159,7 +159,9 @@ const mocks = {
 	}),
 	findAwsDeploymentByApplicationId: find,
 	checkServiceAccess: async (...args) => {
-		assert.deepEqual(args, ["m", "site", "org", "access"]);
+		assert.equal(args[0].user.id, "m");
+		assert.equal(args[0].session.activeOrganizationId, "org");
+		assert.deepEqual(args.slice(1), ["site", "read"]);
 		if (deny) throw Error("denied");
 	},
 	quote: (args) => args.join(" "),

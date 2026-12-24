@@ -1,5 +1,5 @@
 {
-  "id": "17783114-a42c-49f9-abae-1730013dbbc9",
+  "id": "a293a443-ceaf-418e-8e34-ff46e183995f",
   "prevId": "2e0aba0b-93fc-4bfe-a975-1c5d45354753",
   "version": "7",
   "dialect": "postgresql",
@@ -746,168 +746,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.aws_deployment": {
-      "name": "aws_deployment",
-      "schema": "",
-      "columns": {
-        "awsDeploymentId": {
-          "name": "awsDeploymentId",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "applicationId": {
-          "name": "applicationId",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "awsAccessKeyId": {
-          "name": "awsAccessKeyId",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "awsSecretAccessKey": {
-          "name": "awsSecretAccessKey",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "awsRegion": {
-          "name": "awsRegion",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'us-east-1'"
-        },
-        "s3BucketName": {
-          "name": "s3BucketName",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cloudfrontDistributionId": {
-          "name": "cloudfrontDistributionId",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cloudfrontDomainName": {
-          "name": "cloudfrontDomainName",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cfStackId": {
-          "name": "cfStackId",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "certificateArn": {
-          "name": "certificateArn",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cfStackName": {
-          "name": "cfStackName",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "route53HostedZoneId": {
-          "name": "route53HostedZoneId",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "subdomain": {
-          "name": "subdomain",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "parentDomain": {
-          "name": "parentDomain",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "buildCommand": {
-          "name": "buildCommand",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "default": "'npm run build'"
-        },
-        "publishDirectory": {
-          "name": "publishDirectory",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "default": "'dist'"
-        },
-        "status": {
-          "name": "status",
-          "type": "awsDeploymentStatus",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'pending'"
-        },
-        "provisioningLog": {
-          "name": "provisioningLog",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "createdAt": {
-          "name": "createdAt",
-          "type": "timestamp",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updatedAt": {
-          "name": "updatedAt",
-          "type": "timestamp",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "aws_deployment_applicationId_application_applicationId_fk": {
-          "name": "aws_deployment_applicationId_application_applicationId_fk",
-          "tableFrom": "aws_deployment",
-          "tableTo": "application",
-          "columnsFrom": [
-            "applicationId"
-          ],
-          "columnsTo": [
-            "applicationId"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "aws_deployment_applicationId_unique": {
-          "name": "aws_deployment_applicationId_unique",
-          "nullsNotDistinct": false,
-          "columns": [
-            "applicationId"
-          ]
-        }
-      },
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.ai": {
       "name": "ai",
       "schema": "",
@@ -1504,14 +1342,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'nixpacks'"
-        },
-        "deploymentTarget": {
-          "name": "deploymentTarget",
-          "type": "deploymentTarget",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'server'"
         },
         "railpackVersion": {
           "name": "railpackVersion",
@@ -7344,6 +7174,13 @@
           "notNull": true,
           "default": "'{\"server\":{\"type\":\"Dokploy\",\"refreshRate\":60,\"port\":4500,\"token\":\"\",\"retentionDays\":2,\"cronJob\":\"\",\"urlCallback\":\"\",\"thresholds\":{\"cpu\":0,\"memory\":0}},\"containers\":{\"refreshRate\":60,\"services\":{\"include\":[],\"exclude\":[]}}}'::jsonb"
         },
+        "whitelabelingConfig": {
+          "name": "whitelabelingConfig",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false,
+          "default": "'{\"appName\":null,\"appDescription\":null,\"logoUrl\":null,\"faviconUrl\":null,\"customCss\":null,\"loginLogoUrl\":null,\"supportUrl\":null,\"docsUrl\":null,\"errorPageTitle\":null,\"errorPageDescription\":null,\"metaTitle\":null,\"footerText\":null}'::jsonb"
+        },
         "cleanupCacheApplications": {
           "name": "cleanupCacheApplications",
           "type": "boolean",
@@ -7390,16 +7227,6 @@
     }
   },
   "enums": {
-    "public.awsDeploymentStatus": {
-      "name": "awsDeploymentStatus",
-      "schema": "public",
-      "values": [
-        "pending",
-        "provisioning",
-        "active",
-        "error"
-      ]
-    },
     "public.buildType": {
       "name": "buildType",
       "schema": "public",
@@ -7410,14 +7237,6 @@
         "nixpacks",
         "static",
         "railpack"
-      ]
-    },
-    "public.deploymentTarget": {
-      "name": "deploymentTarget",
-      "schema": "public",
-      "values": [
-        "server",
-        "aws_static"
       ]
     },
     "public.sourceType": {

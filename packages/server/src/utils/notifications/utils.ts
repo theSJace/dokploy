@@ -4,6 +4,7 @@ import type {
 	email,
 	gotify,
 	lark,
+	mattermost,
 	ntfy,
 	pushover,
 	resend,
@@ -11,13 +12,13 @@ import type {
 	teams,
 	telegram,
 } from "@dokploy/server/db/schema";
-import nodemailer from "nodemailer";
-import { Resend } from "resend";
+import { providerFetch } from "@dokploy/server/services/logs-and-metrics/provider-fetch";
 
 export const sendEmailNotification = async (
 	connection: typeof email.$inferInsert,
 	subject: string,
 	htmlContent: string,
+	attachments?: { filename: string; content: Buffer }[],
 ) => {
 	try {
 		const {
@@ -28,6 +29,7 @@ export const sendEmailNotification = async (
 			fromAddress,
 			toAddresses,
 		} = connection;
+		const { default: nodemailer } = await import("nodemailer");
 		const transporter = nodemailer.createTransport({
 			host: smtpServer,
 			port: smtpPort,
@@ -40,6 +42,7 @@ export const sendEmailNotification = async (
 			subject,
 			html: htmlContent,
 			textEncoding: "base64",
+			attachments,
 		});
 	} catch (err) {
 		console.log(err);
@@ -55,6 +58,7 @@ export const sendResendNotification = async (
 	htmlContent: string,
 ) => {
 	try {
+		const { Resend } = await import("resend");
 		const client = new Resend(connection.apiKey);
 
 		const result = await client.emails.send({
@@ -80,7 +84,7 @@ export const sendDiscordNotification = async (
 	embed: any,
 ) => {
 	try {
-		const response = await fetch(connection.webhookUrl, {
+		const response = await providerFetch(connection.webhookUrl, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ embeds: [embed] }),
@@ -98,6 +102,30 @@ export const sendDiscordNotification = async (
 	}
 };
 
+export const escapeHtml = (s: string) =>
+	s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+export const formatTelegramErrorMessage = (errorMessage: string) => {
+	const escaped = escapeHtml(errorMessage);
+	const limit = 3000;
+	if (escaped.length <= limit) return escaped;
+	let end = limit;
+	const ampIdx = escaped.lastIndexOf("&", end);
+	if (ampIdx !== -1 && escaped.indexOf(";", ampIdx) >= end) {
+		end = ampIdx;
+	}
+	if (
+		end > 0 &&
+		end < escaped.length &&
+		isHighSurrogate(escaped.charCodeAt(end - 1))
+	) {
+		end--;
+	}
+	return `${escaped.substring(0, end)}…`;
+};
+
+const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+
 export const sendTelegramNotification = async (
 	connection: typeof telegram.$inferInsert,
 	messageText: string,
@@ -108,7 +136,7 @@ export const sendTelegramNotification = async (
 ) => {
 	try {
 		const url = `https://api.telegram.org/bot${connection.botToken}/sendMessage`;
-		await fetch(url, {
+		const response = await fetch(url, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({
@@ -122,8 +150,17 @@ export const sendTelegramNotification = async (
 				},
 			}),
 		});
+		if (!response.ok) {
+			const body = await response.text();
+			throw new Error(
+				`Failed to send telegram notification: ${response.status} ${body}`,
+			);
+		}
 	} catch (err) {
 		console.log(err);
+		throw new Error(
+			`Failed to send telegram notification ${err instanceof Error ? err.message : "Unknown error"}`,
+		);
 	}
 };
 
@@ -132,7 +169,7 @@ export const sendSlackNotification = async (
 	message: any,
 ) => {
 	try {
-		const response = await fetch(connection.webhookUrl, {
+		const response = await providerFetch(connection.webhookUrl, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify(message),
@@ -155,7 +192,7 @@ export const sendGotifyNotification = async (
 	title: string,
 	message: string,
 ) => {
-	const response = await fetch(`${connection.serverUrl}/message`, {
+	const response = await providerFetch(`${connection.serverUrl}/message`, {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
@@ -187,22 +224,52 @@ export const sendNtfyNotification = async (
 	actions: string,
 	message: string,
 ) => {
-	const response = await fetch(`${connection.serverUrl}/${connection.topic}`, {
-		method: "POST",
-		headers: {
-			...(connection.accessToken && {
-				Authorization: `Bearer ${connection.accessToken}`,
-			}),
-			"X-Priority": connection.priority?.toString() || "3",
-			"X-Title": title,
-			"X-Tags": tags,
-			"X-Actions": actions,
+	const response = await providerFetch(
+		`${connection.serverUrl}/${connection.topic}`,
+		{
+			method: "POST",
+			headers: {
+				...(connection.accessToken && {
+					Authorization: `Bearer ${connection.accessToken}`,
+				}),
+				"X-Priority": connection.priority?.toString() || "3",
+				"X-Title": title,
+				"X-Tags": tags,
+				"X-Actions": actions,
+			},
+			body: message,
 		},
-		body: message,
-	});
+	);
 
 	if (!response.ok) {
 		throw new Error(`Failed to send ntfy notification: ${response.statusText}`);
+	}
+};
+
+export const sendMattermostNotification = async (
+	connection: typeof mattermost.$inferInsert,
+	message: any,
+) => {
+	const payload = {
+		...message,
+		// Only include username if it's provided and not empty
+		...(message.username?.trim() && { username: message.username }),
+		// Only include channel if it's provided and not empty
+		...(message.channel?.trim() && {
+			channel: `#${message.channel.replace("#", "")}`,
+		}),
+	};
+
+	const response = await providerFetch(connection.webhookUrl, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(payload),
+	});
+
+	if (!response.ok) {
+		throw new Error(
+			`Failed to send Mattermost notification: ${response.statusText}`,
+		);
 	}
 };
 
@@ -220,7 +287,7 @@ export const sendCustomNotification = async (
 		// Default body with payload
 		const body = JSON.stringify(payload);
 
-		const response = await fetch(connection.endpoint, {
+		const response = await providerFetch(connection.endpoint, {
 			method: "POST",
 			headers,
 			body,
@@ -244,7 +311,7 @@ export const sendLarkNotification = async (
 	message: any,
 ) => {
 	try {
-		await fetch(connection.webhookUrl, {
+		await providerFetch(connection.webhookUrl, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify(message),
@@ -313,7 +380,7 @@ export const sendTeamsNotification = async (
 			],
 		};
 
-		const response = await fetch(connection.webhookUrl, {
+		const response = await providerFetch(connection.webhookUrl, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify(payload),

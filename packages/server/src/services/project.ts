@@ -2,6 +2,7 @@ import { db } from "@dokploy/server/db";
 import {
 	type apiCreateProject,
 	applications,
+	libsql,
 	mariadb,
 	mongo,
 	mysql,
@@ -10,7 +11,7 @@ import {
 	redis,
 } from "@dokploy/server/db/schema";
 import { TRPCError } from "@trpc/server";
-import { eq } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import type { z } from "zod";
 import { createProductionEnvironment } from "./environment";
 
@@ -19,12 +20,14 @@ export type Project = typeof projects.$inferSelect;
 export const createProject = async (
 	input: z.infer<typeof apiCreateProject>,
 	organizationId: string,
+	assignedTo: string,
 ) => {
 	const newProject = await db
 		.insert(projects)
 		.values({
 			...input,
 			organizationId: organizationId,
+			assignedTo,
 		})
 		.returning()
 		.then((value) => value[0]);
@@ -39,6 +42,7 @@ export const createProject = async (
 	// Automatically create a production environment
 	const newEnvironment = await createProductionEnvironment(
 		newProject.projectId,
+		assignedTo,
 	);
 	return {
 		project: newProject,
@@ -46,19 +50,151 @@ export const createProject = async (
 	};
 };
 
+export const serviceColumns = {
+	name: true,
+	description: true,
+	appName: true,
+	createdAt: true,
+	serverId: true,
+	applicationStatus: true,
+} as const;
+
+const projectTreeServiceColumns = {
+	appName: true,
+	name: true,
+	createdAt: true,
+	description: true,
+	serverId: true,
+	assignedTo: true,
+} as const;
+
+/** Every project in the organization with its environments and services, and who each is assigned to. */
+export const findOrganizationProjectTree = (organizationId: string) =>
+	db.query.projects.findMany({
+		where: eq(projects.organizationId, organizationId),
+		orderBy: desc(projects.createdAt),
+		columns: { projectId: true, name: true, assignedTo: true },
+		with: {
+			environments: {
+				columns: {
+					environmentId: true,
+					name: true,
+					isDefault: true,
+					assignedTo: true,
+				},
+				with: {
+					applications: {
+						columns: {
+							...projectTreeServiceColumns,
+							applicationId: true,
+							applicationStatus: true,
+						},
+					},
+					mariadb: {
+						columns: {
+							...projectTreeServiceColumns,
+							mariadbId: true,
+							applicationStatus: true,
+						},
+					},
+					postgres: {
+						columns: {
+							...projectTreeServiceColumns,
+							postgresId: true,
+							applicationStatus: true,
+						},
+					},
+					mysql: {
+						columns: {
+							...projectTreeServiceColumns,
+							mysqlId: true,
+							applicationStatus: true,
+						},
+					},
+					mongo: {
+						columns: {
+							...projectTreeServiceColumns,
+							mongoId: true,
+							applicationStatus: true,
+						},
+					},
+					redis: {
+						columns: {
+							...projectTreeServiceColumns,
+							redisId: true,
+							applicationStatus: true,
+						},
+					},
+					compose: {
+						columns: {
+							...projectTreeServiceColumns,
+							composeId: true,
+							composeStatus: true,
+						},
+					},
+					libsql: {
+						columns: {
+							...projectTreeServiceColumns,
+							libsqlId: true,
+							applicationStatus: true,
+						},
+					},
+				},
+			},
+		},
+	});
+
 export const findProjectById = async (projectId: string) => {
 	const project = await db.query.projects.findFirst({
 		where: eq(projects.projectId, projectId),
 		with: {
 			environments: {
 				with: {
-					applications: true,
-					mariadb: true,
-					mongo: true,
-					mysql: true,
-					postgres: true,
-					redis: true,
-					compose: true,
+					applications: {
+						columns: {
+							...serviceColumns,
+							applicationId: true,
+							icon: true,
+						},
+						with: { server: { columns: { name: true } } },
+					},
+					compose: {
+						columns: {
+							...serviceColumns,
+							composeId: true,
+							composeStatus: true,
+						},
+						with: { server: { columns: { name: true } } },
+					},
+					libsql: {
+						columns: { ...serviceColumns, libsqlId: true },
+						with: { server: { columns: { name: true } } },
+					},
+					mariadb: {
+						columns: { ...serviceColumns, mariadbId: true },
+						with: { server: { columns: { name: true } } },
+					},
+					mongo: {
+						columns: { ...serviceColumns, mongoId: true },
+						with: { server: { columns: { name: true } } },
+					},
+					mysql: {
+						columns: { ...serviceColumns, mysqlId: true },
+						with: { server: { columns: { name: true } } },
+					},
+					postgres: {
+						columns: { ...serviceColumns, postgresId: true },
+						with: { server: { columns: { name: true } } },
+					},
+					redis: {
+						columns: { ...serviceColumns, redisId: true },
+						with: { server: { columns: { name: true } } },
+					},
+				},
+			},
+			projectTags: {
+				with: {
+					tag: true,
 				},
 			},
 		},
@@ -100,24 +236,49 @@ export const updateProjectById = async (
 
 export const validUniqueServerAppName = async (appName: string) => {
 	const query = await db.query.environments.findMany({
+		columns: { environmentId: true },
 		with: {
 			applications: {
 				where: eq(applications.appName, appName),
+				columns: {
+					appName: true,
+				},
+			},
+			libsql: {
+				where: eq(libsql.appName, appName),
+				columns: {
+					appName: true,
+				},
 			},
 			mariadb: {
 				where: eq(mariadb.appName, appName),
+				columns: {
+					appName: true,
+				},
 			},
 			mongo: {
 				where: eq(mongo.appName, appName),
+				columns: {
+					appName: true,
+				},
 			},
 			mysql: {
 				where: eq(mysql.appName, appName),
+				columns: {
+					appName: true,
+				},
 			},
 			postgres: {
 				where: eq(postgres.appName, appName),
+				columns: {
+					appName: true,
+				},
 			},
 			redis: {
 				where: eq(redis.appName, appName),
+				columns: {
+					appName: true,
+				},
 			},
 		},
 	});
@@ -126,6 +287,7 @@ export const validUniqueServerAppName = async (appName: string) => {
 	const nonEmptyProjects = query.filter(
 		(project) =>
 			project.applications.length > 0 ||
+			project.libsql.length > 0 ||
 			project.mariadb.length > 0 ||
 			project.mongo.length > 0 ||
 			project.mysql.length > 0 ||

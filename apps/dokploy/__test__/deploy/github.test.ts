@@ -2,9 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
 	extractCommitMessage,
 	extractImageName,
+	extractImageNameFromRequest,
 	extractImageTag,
 	extractImageTagFromRequest,
-} from "@/pages/api/deploy/[refreshToken]";
+} from "@/server/routes/deploy/refresh-token";
 
 describe("GitHub Webhook Skip CI", () => {
 	const mockGithubHeaders = {
@@ -114,6 +115,24 @@ describe("GitHub Webhook Skip CI", () => {
 });
 
 describe("GitHub Packages Docker Image Tag Extraction", () => {
+	it.each([
+		["ghcr.io/org/app:12345", "ghcr.io/org/app", "12345"],
+		["registry:5000/org/app:7", "registry:5000/org/app", "7"],
+		["registry:5000/org/app", "registry:5000/org/app", null],
+	] as const)(
+		"parses the configured image and package URL %s",
+		(url, name, tag) => {
+			const headers = { "x-github-event": "registry_package" };
+			const body = {
+				registry_package: { package_version: { package_url: url } },
+			};
+			expect(extractImageName(url)).toBe(name);
+			expect(extractImageTag(url)).toBe(tag ?? "latest");
+			expect(extractImageNameFromRequest(headers, body)).toBe(name);
+			expect(extractImageTagFromRequest(headers, body)).toBe(tag);
+		},
+	);
+
 	it("should extract tag from container_metadata", () => {
 		const headers = { "x-github-event": "registry_package" };
 		const body = {
@@ -414,6 +433,25 @@ describe("Docker Image Name and Tag Extraction", () => {
 		it("should handle numeric tags", () => {
 			expect(extractImageTag("my-image:123")).toBe("123");
 			expect(extractImageTag("my-image:1")).toBe("1");
+		});
+
+		it("should return 'latest' for registry with port but no tag", () => {
+			expect(extractImageTag("registry.example.com:5000/myimage")).toBe(
+				"latest",
+			);
+			expect(extractImageTag("registry:5000/fedora/httpd")).toBe("latest");
+			expect(extractImageTag("localhost:5000/myapp")).toBe("latest");
+			expect(extractImageTag("my-registry.io:443/org/app")).toBe("latest");
+		});
+
+		it("should extract tag from registry with port and tag", () => {
+			expect(extractImageTag("registry:5000/image:tag")).toBe("tag");
+			expect(extractImageTag("registry.example.com:5000/myimage:v2.0")).toBe(
+				"v2.0",
+			);
+			expect(extractImageTag("localhost:5000/app:sha-abc123")).toBe(
+				"sha-abc123",
+			);
 		});
 	});
 });

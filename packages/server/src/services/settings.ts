@@ -7,11 +7,14 @@ import {
 import { and, eq } from "drizzle-orm";
 
 import semver from "semver";
+import { docker } from "../constants";
 import { db } from "../db";
 import { compose } from "../db/schema";
 import {
+	ensureTraefikImage,
 	initializeStandaloneTraefik,
 	initializeTraefikService,
+	TRAEFIK_VERSION,
 	type TraefikOptions,
 } from "../setup/traefik-setup";
 export interface IUpdateData {
@@ -42,6 +45,98 @@ export const getServiceImageDigest = async () => {
 	}
 
 	return currentDigest;
+};
+
+export interface ImagePullProgress {
+	status: string;
+	downloadedBytes: number;
+	totalBytes: number;
+	layersDone: number;
+	layersTotal: number;
+}
+
+interface PullEvent {
+	id?: string;
+	status?: string;
+	error?: string;
+	progressDetail?: { current?: number; total?: number };
+}
+
+export const pullDokployImage = async (
+	version: string,
+	onProgress: (progress: ImagePullProgress) => void,
+) => {
+	const layers = new Map<
+		string,
+		{ current: number; total: number; done: boolean }
+	>();
+	let status = "Starting download";
+
+	const report = () => {
+		let downloadedBytes = 0;
+		let totalBytes = 0;
+		let layersDone = 0;
+		for (const layer of layers.values()) {
+			downloadedBytes += layer.current;
+			totalBytes += layer.total;
+			if (layer.done) layersDone++;
+		}
+		onProgress({
+			status,
+			downloadedBytes,
+			totalBytes,
+			layersDone,
+			layersTotal: layers.size,
+		});
+	};
+
+	const stream = await docker.pull(`dokploy/dokploy:${version}`);
+	// docker.pull resolves before the download ends and reports errors in the stream.
+	await new Promise<void>((resolve, reject) => {
+		docker.modem.followProgress(
+			stream,
+			(error: Error | null, events: PullEvent[] = []) => {
+				const failed = events.find((event) => event.error);
+				if (error || failed) {
+					reject(error ?? new Error(failed?.error));
+				} else {
+					resolve();
+				}
+			},
+			(event: PullEvent) => {
+				if (event.error) return;
+				if (!event.id || !event.status) {
+					if (event.status) status = event.status;
+					report();
+					return;
+				}
+				const layer = layers.get(event.id) ?? {
+					current: 0,
+					total: 0,
+					done: false,
+				};
+				const { current, total } = event.progressDetail ?? {};
+				if (event.status === "Downloading" && total) {
+					layer.current = current ?? 0;
+					layer.total = total;
+					status = "Downloading";
+				} else if (event.status === "Download complete") {
+					layer.current = layer.total;
+				} else if (event.status === "Extracting") {
+					layer.current = layer.total;
+					status = "Extracting";
+				} else if (
+					event.status === "Pull complete" ||
+					event.status === "Already exists"
+				) {
+					layer.current = layer.total;
+					layer.done = true;
+				}
+				layers.set(event.id, layer);
+				report();
+			},
+		);
+	});
 };
 
 /** Returns latest version number and information whether server update is available by comparing current image's digest against digest for provided image tag via Docker hub API. */
@@ -314,7 +409,12 @@ export const reloadDockerResource = async (
 export const readEnvironmentVariables = async (
 	resourceName: string,
 	serverId?: string,
-) => {
+) => (await readEnvironmentVariableList(resourceName, serverId)).join("\n");
+
+export const readEnvironmentVariableList = async (
+	resourceName: string,
+	serverId?: string,
+): Promise<string[]> => {
 	const resourceType = await getDockerResourceType(resourceName, serverId);
 	let command = "";
 	if (resourceType === "service") {
@@ -331,9 +431,9 @@ export const readEnvironmentVariables = async (
 		result = stdout.trim();
 	}
 	if (result === "null") {
-		return "";
+		return [];
 	}
-	return JSON.parse(result)?.join("\n");
+	return JSON.parse(result) ?? [];
 };
 
 export const readPorts = async (
@@ -383,12 +483,12 @@ export const readPorts = async (
 	const seenPorts = new Set<string>();
 	for (const key in parsedResult) {
 		if (Object.hasOwn(parsedResult, key)) {
-			const containerPortMapppings = parsedResult[key];
+			const containerPortMappings = parsedResult[key];
 			const protocol = key.split("/")[1];
 			const targetPort = Number.parseInt(key.split("/")[0] ?? "0", 10);
 
 			// Take only the first mapping to avoid duplicates (IPv4 and IPv6)
-			const firstMapping = containerPortMapppings[0];
+			const firstMapping = containerPortMappings[0];
 			if (firstMapping) {
 				const publishedPort = Number.parseInt(firstMapping.HostPort, 10);
 				const portKey = `${targetPort}-${publishedPort}-${protocol}`;
@@ -408,22 +508,79 @@ export const readPorts = async (
 	);
 };
 
+export const DOKPLOY_PANEL_PORT = 3000;
+
+export const PANEL_PORT_RECOVERY_COMMAND = `docker service update --publish-add published=${DOKPLOY_PANEL_PORT},target=${DOKPLOY_PANEL_PORT},mode=host dokploy`;
+
+export const isPanelPortPublished = async () => {
+	const ports = await readPorts("dokploy");
+	return ports.some((port) => port.targetPort === DOKPLOY_PANEL_PORT);
+};
+
+export const isRequestFromPanelHost = (
+	requestHost: string | undefined,
+	panelHost: string | null | undefined,
+) => {
+	if (!requestHost || !panelHost) return false;
+	try {
+		const { hostname, port } = new URL(`http://${requestHost}`);
+		if (Number(port) === DOKPLOY_PANEL_PORT) return false;
+		return hostname === panelHost.trim().toLowerCase();
+	} catch {
+		return false;
+	}
+};
+
+export const togglePanelPort = async (enable: boolean) => {
+	const resourceType = await getDockerResourceType("dokploy");
+	if (resourceType !== "service") {
+		throw new Error(
+			"The Dokploy panel is not running as a Docker Swarm service, the port can't be managed from the UI",
+		);
+	}
+	const publishFlag = enable
+		? `--publish-add published=${DOKPLOY_PANEL_PORT},target=${DOKPLOY_PANEL_PORT},mode=host`
+		: `--publish-rm published=${DOKPLOY_PANEL_PORT},target=${DOKPLOY_PANEL_PORT},mode=host --publish-rm published=${DOKPLOY_PANEL_PORT},target=${DOKPLOY_PANEL_PORT},mode=ingress`;
+	await execAsync(`docker service update --detach ${publishFlag} dokploy`);
+};
+
 export const checkPortInUse = async (
 	port: number,
 	serverId?: string,
 ): Promise<{ isInUse: boolean; conflictingContainer?: string }> => {
 	try {
-		const command = `docker ps -a --format '{{.Names}}' | grep -v '^dokploy-traefik$' | while read name; do docker port "$name" 2>/dev/null | grep -q ':${port}' && echo "$name" && break; done || true`;
-		const { stdout } = serverId
-			? await execAsyncRemote(serverId, command)
-			: await execAsync(command);
+		// Check if port is in use by a Docker container
+		const dockerCommand = `docker ps -a --format '{{.Names}}' | grep -v '^dokploy-traefik$' | while read name; do docker port "$name" 2>/dev/null | grep -q ':${port}' && echo "$name" && break; done || true`;
+		const { stdout: dockerOut } = serverId
+			? await execAsyncRemote(serverId, dockerCommand)
+			: await execAsync(dockerCommand);
 
-		const container = stdout.trim();
+		const container = dockerOut.trim();
 
-		return {
-			isInUse: !!container,
-			conflictingContainer: container || undefined,
-		};
+		if (container) {
+			return {
+				isInUse: true,
+				conflictingContainer: `container "${container}"`,
+			};
+		}
+
+		// Check if port is in use by a host-level service (non-Docker)
+		// Dokploy runs inside a container, so we spawn an ephemeral container
+		// with --net=host to share the host's network stack and use nc -z to
+		// check if something is listening on the port
+		const hostCommand = `docker run --rm --net=host busybox sh -c 'nc -z 0.0.0.0 ${port} 2>/dev/null && echo in_use || echo free'`;
+		const { stdout: hostOut } = serverId
+			? await execAsyncRemote(serverId, hostCommand)
+			: await execAsync(hostCommand);
+
+		if (hostOut.includes("in_use")) {
+			return {
+				isInUse: true,
+				conflictingContainer: "a host-level service",
+			};
+		}
+
+		return { isInUse: false };
 	} catch (error) {
 		console.error("Error checking port availability:", error);
 		return { isInUse: false };
@@ -456,6 +613,130 @@ export const writeTraefikSetup = async (input: TraefikOptions) => {
 	}
 };
 
+const splitImageReference = (image: string) => {
+	// Swarm service images carry a @sha256 digest.
+	const reference = image.split("@")[0] ?? "";
+	const tagStart = reference.lastIndexOf(":");
+	// A colon followed by a slash is a registry port, not a tag.
+	if (tagStart === -1 || reference.slice(tagStart).includes("/")) {
+		return { repository: reference, tag: null };
+	}
+	return {
+		repository: reference.slice(0, tagStart),
+		tag: reference.slice(tagStart + 1),
+	};
+};
+
+export const parseTraefikImageVersion = (image: string) => {
+	const { tag } = splitImageReference(image);
+	return tag ? (semver.coerce(tag)?.version ?? null) : null;
+};
+
+// The exec helpers have no timeout of their own.
+const rejectAfter = <T>(promise: Promise<T>, ms: number, message: string) => {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const deadline = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new Error(message)), ms);
+	});
+	return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+};
+
+const OFFICIAL_TRAEFIK_REPOSITORIES = [
+	"traefik",
+	"library/traefik",
+	"docker.io/traefik",
+	"docker.io/library/traefik",
+];
+
+type TraefikVersionStatus =
+	| "not-found"
+	| "custom"
+	| "unknown"
+	| "outdated"
+	| "up-to-date"
+	| "newer";
+
+export const getTraefikOverview = async (serverId?: string) => {
+	const recommendedVersion = TRAEFIK_VERSION;
+
+	// Unlike getDockerResourceType, an unreachable server throws instead of
+	// being reported as a missing Traefik.
+	const command = `
+if ! docker info >/dev/null 2>&1; then
+	echo "docker-unavailable"
+elif docker service inspect dokploy-traefik >/dev/null 2>&1; then
+	task=$(docker service ps dokploy-traefik --filter desired-state=running --no-trunc -q | head -n 1)
+	[ -z "$task" ] && task=$(docker service ps dokploy-traefik --no-trunc -q | head -n 1)
+	if [ -n "$task" ]; then
+		docker inspect "$task" --format '{{.Spec.ContainerSpec.Image}}|{{.Status.State}}|{{.Status.Timestamp}}'
+	else
+		echo "$(docker service inspect dokploy-traefik --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}')|stopped|"
+	fi
+elif docker container inspect dokploy-traefik >/dev/null 2>&1; then
+	docker container inspect dokploy-traefik --format '{{.Config.Image}}|{{.State.Status}}|{{.State.StartedAt}}'
+else
+	echo "missing"
+fi`;
+	const { stdout } = await rejectAfter(
+		serverId ? execAsyncRemote(serverId, command) : execAsync(command),
+		30_000,
+		"Timed out reading the Traefik status from this server after 30 seconds.",
+	);
+	const output = stdout.trim();
+
+	if (output === "docker-unavailable") {
+		throw new Error(
+			"Docker is not reachable on this server. Check that it is installed and running.",
+		);
+	}
+	if (output === "missing") {
+		return {
+			state: null,
+			startedAt: null,
+			image: null,
+			currentVersion: null,
+			recommendedVersion,
+			versionStatus: "not-found" as const,
+		};
+	}
+
+	const [image = "", state = "", startedAt = ""] = output.split("|");
+	const currentVersion = parseTraefikImageVersion(image);
+	const target = semver.coerce(recommendedVersion)?.version;
+
+	let versionStatus: TraefikVersionStatus = "up-to-date";
+	if (
+		!OFFICIAL_TRAEFIK_REPOSITORIES.includes(
+			splitImageReference(image).repository,
+		)
+	) {
+		versionStatus = "custom";
+	} else if (!currentVersion || !target) {
+		versionStatus = "unknown";
+	} else if (semver.lt(currentVersion, target)) {
+		versionStatus = "outdated";
+	} else if (semver.gt(currentVersion, target)) {
+		versionStatus = "newer";
+	}
+
+	return {
+		state: state || null,
+		startedAt: state === "running" && startedAt ? startedAt : null,
+		image,
+		currentVersion,
+		recommendedVersion,
+		versionStatus,
+	};
+};
+
+// Stays under proxy timeouts (~100s); the download continues in the background.
+export const pullTraefikImage = (serverId?: string) =>
+	rejectAfter(
+		ensureTraefikImage(serverId),
+		90_000,
+		"the download took longer than 90 seconds. It continues in the background, so try again in a minute.",
+	);
+
 export const reconnectServicesToTraefik = async (serverId?: string) => {
 	const composeResult = await db.query.compose.findMany({
 		where: and(
@@ -464,13 +745,13 @@ export const reconnectServicesToTraefik = async (serverId?: string) => {
 		),
 	});
 
-	if (!composeResult) {
+	if (composeResult.length === 0) {
 		return;
 	}
 	let commands = "";
 
 	for (const compose of composeResult) {
-		commands += `docker network connect ${compose.appName} $(docker ps --filter "name=dokploy-traefik" -q) >/dev/null 2>&1\n`;
+		commands += `docker network connect ${compose.appName} $(docker ps --filter "name=dokploy-traefik" -q) >/dev/null 2>&1 || true\n`;
 	}
 
 	if (serverId) {
@@ -478,4 +759,46 @@ export const reconnectServicesToTraefik = async (serverId?: string) => {
 	} else {
 		await execAsync(commands);
 	}
+};
+
+export const keepTraefikServiceConnected = async () => {
+	const reconnect = () =>
+		reconnectServicesToTraefik().catch((error) =>
+			console.error("Failed to reconnect isolated networks to Traefik", error),
+		);
+	const watch = async () => {
+		try {
+			const standalone = await docker
+				.getContainer("dokploy-traefik")
+				.inspect()
+				.then(
+					() => true,
+					() => false,
+				);
+			if (standalone) return;
+
+			const events = await docker.getEvents({
+				filters: {
+					type: ["container"],
+					event: ["start"],
+					label: ["com.docker.swarm.service.name=dokploy-traefik"],
+				},
+			});
+			let stopped = false;
+			const restart = () => {
+				if (stopped) return;
+				stopped = true;
+				setTimeout(watch, 5000);
+			};
+			events.on("data", reconnect);
+			events.on("error", restart);
+			events.on("end", restart);
+			events.on("close", restart);
+			await reconnect();
+		} catch (error) {
+			console.error("Failed to watch the Traefik service", error);
+			setTimeout(watch, 5000);
+		}
+	};
+	await watch();
 };

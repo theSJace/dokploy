@@ -5,6 +5,7 @@ import {
 	type apiCreateEmail,
 	type apiCreateGotify,
 	type apiCreateLark,
+	type apiCreateMattermost,
 	type apiCreateNtfy,
 	type apiCreatePushover,
 	type apiCreateResend,
@@ -16,6 +17,7 @@ import {
 	type apiUpdateEmail,
 	type apiUpdateGotify,
 	type apiUpdateLark,
+	type apiUpdateMattermost,
 	type apiUpdateNtfy,
 	type apiUpdatePushover,
 	type apiUpdateResend,
@@ -27,8 +29,10 @@ import {
 	email,
 	gotify,
 	lark,
+	mattermost,
 	notifications,
 	ntfy,
+	projects,
 	pushover,
 	resend,
 	slack,
@@ -36,15 +40,58 @@ import {
 	telegram,
 } from "@dokploy/server/db/schema";
 import { TRPCError } from "@trpc/server";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { z } from "zod";
 
 export type Notification = typeof notifications.$inferSelect;
+
+const findNotificationProjectIds = async (
+	projectIds: string[] | null | undefined,
+	organizationId = "",
+	notificationId?: string,
+) => {
+	if (!projectIds) return projectIds;
+
+	const organizationProjects = await db.query.projects.findMany({
+		where: and(
+			eq(projects.organizationId, organizationId),
+			inArray(projects.projectId, projectIds),
+		),
+		columns: { projectId: true },
+	});
+	const notification = notificationId
+		? await db.query.notifications.findFirst({
+				where: eq(notifications.notificationId, notificationId),
+				columns: { projectIds: true },
+			})
+		: undefined;
+
+	// Already saved ids stay valid after their project is deleted, otherwise the
+	// notification could not be edited anymore.
+	const allowedIds = new Set([
+		...organizationProjects.map((project) => project.projectId),
+		...(notification?.projectIds ?? []),
+	]);
+	const validIds = projectIds.filter((id) => allowedIds.has(id));
+
+	if (validIds.length === 0) {
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: "None of the selected projects exist in this organization",
+		});
+	}
+
+	return validIds;
+};
 
 export const createSlackNotification = async (
 	input: z.infer<typeof apiCreateSlack>,
 	organizationId: string,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		organizationId,
+	);
 	await db.transaction(async (tx) => {
 		const newSlack = await tx
 			.insert(slack)
@@ -70,12 +117,14 @@ export const createSlackNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				notificationType: "slack",
 				organizationId: organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.returning()
 			.then((value) => value[0]);
@@ -94,6 +143,11 @@ export const createSlackNotification = async (
 export const updateSlackNotification = async (
 	input: z.infer<typeof apiUpdateSlack>,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		input.organizationId,
+		input.notificationId,
+	);
 	await db.transaction(async (tx) => {
 		const newDestination = await tx
 			.update(notifications)
@@ -102,11 +156,13 @@ export const updateSlackNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				organizationId: input.organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.where(eq(notifications.notificationId, input.notificationId))
 			.returning()
@@ -137,6 +193,10 @@ export const createTelegramNotification = async (
 	input: z.infer<typeof apiCreateTelegram>,
 	organizationId: string,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		organizationId,
+	);
 	await db.transaction(async (tx) => {
 		const newTelegram = await tx
 			.insert(telegram)
@@ -163,12 +223,14 @@ export const createTelegramNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				notificationType: "telegram",
 				organizationId: organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.returning()
 			.then((value) => value[0]);
@@ -187,6 +249,11 @@ export const createTelegramNotification = async (
 export const updateTelegramNotification = async (
 	input: z.infer<typeof apiUpdateTelegram>,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		input.organizationId,
+		input.notificationId,
+	);
 	await db.transaction(async (tx) => {
 		const newDestination = await tx
 			.update(notifications)
@@ -195,11 +262,13 @@ export const updateTelegramNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				organizationId: input.organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.where(eq(notifications.notificationId, input.notificationId))
 			.returning()
@@ -231,6 +300,10 @@ export const createDiscordNotification = async (
 	input: z.infer<typeof apiCreateDiscord>,
 	organizationId: string,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		organizationId,
+	);
 	await db.transaction(async (tx) => {
 		const newDiscord = await tx
 			.insert(discord)
@@ -256,12 +329,14 @@ export const createDiscordNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				notificationType: "discord",
 				organizationId: organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.returning()
 			.then((value) => value[0]);
@@ -280,6 +355,11 @@ export const createDiscordNotification = async (
 export const updateDiscordNotification = async (
 	input: z.infer<typeof apiUpdateDiscord>,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		input.organizationId,
+		input.notificationId,
+	);
 	await db.transaction(async (tx) => {
 		const newDestination = await tx
 			.update(notifications)
@@ -288,11 +368,13 @@ export const updateDiscordNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				organizationId: input.organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.where(eq(notifications.notificationId, input.notificationId))
 			.returning()
@@ -323,6 +405,10 @@ export const createEmailNotification = async (
 	input: z.infer<typeof apiCreateEmail>,
 	organizationId: string,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		organizationId,
+	);
 	await db.transaction(async (tx) => {
 		const newEmail = await tx
 			.insert(email)
@@ -352,12 +438,14 @@ export const createEmailNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				notificationType: "email",
 				organizationId: organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.returning()
 			.then((value) => value[0]);
@@ -376,6 +464,11 @@ export const createEmailNotification = async (
 export const updateEmailNotification = async (
 	input: z.infer<typeof apiUpdateEmail>,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		input.organizationId,
+		input.notificationId,
+	);
 	await db.transaction(async (tx) => {
 		const newDestination = await tx
 			.update(notifications)
@@ -384,11 +477,13 @@ export const updateEmailNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				organizationId: input.organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.where(eq(notifications.notificationId, input.notificationId))
 			.returning()
@@ -423,6 +518,10 @@ export const createResendNotification = async (
 	input: z.infer<typeof apiCreateResend>,
 	organizationId: string,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		organizationId,
+	);
 	await db.transaction(async (tx) => {
 		const newResend = await tx
 			.insert(resend)
@@ -449,12 +548,14 @@ export const createResendNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				notificationType: "resend",
 				organizationId: organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.returning()
 			.then((value) => value[0]);
@@ -473,6 +574,11 @@ export const createResendNotification = async (
 export const updateResendNotification = async (
 	input: z.infer<typeof apiUpdateResend>,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		input.organizationId,
+		input.notificationId,
+	);
 	await db.transaction(async (tx) => {
 		const newDestination = await tx
 			.update(notifications)
@@ -481,11 +587,13 @@ export const updateResendNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				organizationId: input.organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.where(eq(notifications.notificationId, input.notificationId))
 			.returning()
@@ -517,6 +625,10 @@ export const createGotifyNotification = async (
 	input: z.infer<typeof apiCreateGotify>,
 	organizationId: string,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		organizationId,
+	);
 	await db.transaction(async (tx) => {
 		const newGotify = await tx
 			.insert(gotify)
@@ -544,9 +656,12 @@ export const createGotifyNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
+				serverThreshold: input.serverThreshold,
+				projectIds,
 				notificationType: "gotify",
 				organizationId: organizationId,
 			})
@@ -567,6 +682,11 @@ export const createGotifyNotification = async (
 export const updateGotifyNotification = async (
 	input: z.infer<typeof apiUpdateGotify>,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		input.organizationId,
+		input.notificationId,
+	);
 	await db.transaction(async (tx) => {
 		const newDestination = await tx
 			.update(notifications)
@@ -575,9 +695,12 @@ export const updateGotifyNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
+				serverThreshold: input.serverThreshold,
+				projectIds,
 				organizationId: input.organizationId,
 			})
 			.where(eq(notifications.notificationId, input.notificationId))
@@ -609,6 +732,10 @@ export const createNtfyNotification = async (
 	input: z.infer<typeof apiCreateNtfy>,
 	organizationId: string,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		organizationId,
+	);
 	await db.transaction(async (tx) => {
 		const newNtfy = await tx
 			.insert(ntfy)
@@ -636,9 +763,12 @@ export const createNtfyNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
+				serverThreshold: input.serverThreshold,
+				projectIds,
 				notificationType: "ntfy",
 				organizationId: organizationId,
 			})
@@ -659,6 +789,11 @@ export const createNtfyNotification = async (
 export const updateNtfyNotification = async (
 	input: z.infer<typeof apiUpdateNtfy>,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		input.organizationId,
+		input.notificationId,
+	);
 	await db.transaction(async (tx) => {
 		const newDestination = await tx
 			.update(notifications)
@@ -667,9 +802,12 @@ export const updateNtfyNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
+				serverThreshold: input.serverThreshold,
+				projectIds,
 				organizationId: input.organizationId,
 			})
 			.where(eq(notifications.notificationId, input.notificationId))
@@ -701,6 +839,10 @@ export const createCustomNotification = async (
 	input: z.infer<typeof apiCreateCustom>,
 	organizationId: string,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		organizationId,
+	);
 	await db.transaction(async (tx) => {
 		const newCustom = await tx
 			.insert(custom)
@@ -726,11 +868,14 @@ export const createCustomNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
+				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				notificationType: "custom",
 				organizationId: organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.returning()
 			.then((value) => value[0]);
@@ -749,6 +894,11 @@ export const createCustomNotification = async (
 export const updateCustomNotification = async (
 	input: z.infer<typeof apiUpdateCustom>,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		input.organizationId,
+		input.notificationId,
+	);
 	await db.transaction(async (tx) => {
 		const newDestination = await tx
 			.update(notifications)
@@ -757,11 +907,13 @@ export const updateCustomNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				organizationId: input.organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.where(eq(notifications.notificationId, input.notificationId))
 			.returning()
@@ -797,6 +949,7 @@ export const findNotificationById = async (notificationId: string) => {
 			resend: true,
 			gotify: true,
 			ntfy: true,
+			mattermost: true,
 			custom: true,
 			lark: true,
 			pushover: true,
@@ -825,6 +978,10 @@ export const createLarkNotification = async (
 	input: z.infer<typeof apiCreateLark>,
 	organizationId: string,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		organizationId,
+	);
 	await db.transaction(async (tx) => {
 		const newLark = await tx
 			.insert(lark)
@@ -849,11 +1006,14 @@ export const createLarkNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
+				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				notificationType: "lark",
 				organizationId: organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.returning()
 			.then((value) => value[0]);
@@ -872,6 +1032,11 @@ export const createLarkNotification = async (
 export const updateLarkNotification = async (
 	input: z.infer<typeof apiUpdateLark>,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		input.organizationId,
+		input.notificationId,
+	);
 	await db.transaction(async (tx) => {
 		const newDestination = await tx
 			.update(notifications)
@@ -880,11 +1045,13 @@ export const updateLarkNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				organizationId: input.organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.where(eq(notifications.notificationId, input.notificationId))
 			.returning()
@@ -914,6 +1081,10 @@ export const createTeamsNotification = async (
 	input: z.infer<typeof apiCreateTeams>,
 	organizationId: string,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		organizationId,
+	);
 	await db.transaction(async (tx) => {
 		const newTeams = await tx
 			.insert(teams)
@@ -938,12 +1109,14 @@ export const createTeamsNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				notificationType: "teams",
 				organizationId: organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.returning()
 			.then((value) => value[0]);
@@ -962,6 +1135,11 @@ export const createTeamsNotification = async (
 export const updateTeamsNotification = async (
 	input: z.infer<typeof apiUpdateTeams>,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		input.organizationId,
+		input.notificationId,
+	);
 	await db.transaction(async (tx) => {
 		const newDestination = await tx
 			.update(notifications)
@@ -970,11 +1148,13 @@ export const updateTeamsNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				organizationId: input.organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.where(eq(notifications.notificationId, input.notificationId))
 			.returning()
@@ -1015,10 +1195,121 @@ export const updateNotificationById = async (
 	return result[0];
 };
 
+export const createMattermostNotification = async (
+	input: z.infer<typeof apiCreateMattermost>,
+	organizationId: string,
+) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		organizationId,
+	);
+	await db.transaction(async (tx) => {
+		const newMattermost = await tx
+			.insert(mattermost)
+			.values({
+				webhookUrl: input.webhookUrl,
+				channel: input.channel,
+				username: input.username,
+			})
+			.returning()
+			.then((value) => value[0]);
+
+		if (!newMattermost) {
+			throw new TRPCError({
+				code: "BAD_REQUEST",
+				message: "Error input: Inserting mattermost",
+			});
+		}
+
+		const newDestination = await tx
+			.insert(notifications)
+			.values({
+				mattermostId: newMattermost.mattermostId,
+				name: input.name,
+				appDeploy: input.appDeploy,
+				appBuildError: input.appBuildError,
+				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
+				volumeBackup: input.volumeBackup,
+				dokployRestart: input.dokployRestart,
+				dockerCleanup: input.dockerCleanup,
+				notificationType: "mattermost",
+				organizationId: organizationId,
+				serverThreshold: input.serverThreshold,
+				projectIds,
+			})
+			.returning()
+			.then((value) => value[0]);
+
+		if (!newDestination) {
+			throw new TRPCError({
+				code: "BAD_REQUEST",
+				message: "Error input: Inserting notification",
+			});
+		}
+
+		return newDestination;
+	});
+};
+
+export const updateMattermostNotification = async (
+	input: z.infer<typeof apiUpdateMattermost>,
+) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		input.organizationId,
+		input.notificationId,
+	);
+	await db.transaction(async (tx) => {
+		const newDestination = await tx
+			.update(notifications)
+			.set({
+				name: input.name,
+				appDeploy: input.appDeploy,
+				appBuildError: input.appBuildError,
+				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
+				volumeBackup: input.volumeBackup,
+				dokployRestart: input.dokployRestart,
+				dockerCleanup: input.dockerCleanup,
+				organizationId: input.organizationId,
+				serverThreshold: input.serverThreshold,
+				projectIds,
+			})
+			.where(eq(notifications.notificationId, input.notificationId))
+			.returning()
+			.then((value) => value[0]);
+
+		if (!newDestination) {
+			throw new TRPCError({
+				code: "BAD_REQUEST",
+				message: "Error Updating notification",
+			});
+		}
+
+		await tx
+			.update(mattermost)
+			.set({
+				webhookUrl: input.webhookUrl,
+				channel: input.channel,
+				username: input.username,
+			})
+			.where(eq(mattermost.mattermostId, input.mattermostId))
+			.returning()
+			.then((value) => value[0]);
+
+		return newDestination;
+	});
+};
+
 export const createPushoverNotification = async (
 	input: z.infer<typeof apiCreatePushover>,
 	organizationId: string,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		organizationId,
+	);
 	await db.transaction(async (tx) => {
 		const newPushover = await tx
 			.insert(pushover)
@@ -1047,10 +1338,12 @@ export const createPushoverNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 				notificationType: "pushover",
 				organizationId: organizationId,
 			})
@@ -1071,6 +1364,11 @@ export const createPushoverNotification = async (
 export const updatePushoverNotification = async (
 	input: z.infer<typeof apiUpdatePushover>,
 ) => {
+	const projectIds = await findNotificationProjectIds(
+		input.projectIds,
+		input.organizationId,
+		input.notificationId,
+	);
 	await db.transaction(async (tx) => {
 		const newDestination = await tx
 			.update(notifications)
@@ -1079,11 +1377,13 @@ export const updatePushoverNotification = async (
 				appDeploy: input.appDeploy,
 				appBuildError: input.appBuildError,
 				databaseBackup: input.databaseBackup,
+				dokployBackup: input.dokployBackup,
 				volumeBackup: input.volumeBackup,
 				dokployRestart: input.dokployRestart,
 				dockerCleanup: input.dockerCleanup,
 				organizationId: input.organizationId,
 				serverThreshold: input.serverThreshold,
+				projectIds,
 			})
 			.where(eq(notifications.notificationId, input.notificationId))
 			.returning()

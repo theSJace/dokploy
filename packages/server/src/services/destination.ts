@@ -4,12 +4,12 @@ import {
 	destinations,
 } from "@dokploy/server/db/schema";
 import { TRPCError } from "@trpc/server";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import type { z } from "zod";
 
 export type Destination = typeof destinations.$inferSelect;
 
-export const createDestintation = async (
+export const createDestination = async (
 	input: z.infer<typeof apiCreateDestination>,
 	organizationId: string,
 ) => {
@@ -40,6 +40,20 @@ export const findDestinationById = async (destinationId: string) => {
 		throw new TRPCError({
 			code: "NOT_FOUND",
 			message: "Destination not found",
+		});
+	}
+	return destination;
+};
+
+export const findDestinationByIdForOrganization = async (
+	destinationId: string,
+	organizationId: string,
+) => {
+	const destination = await findDestinationById(destinationId);
+	if (destination.organizationId !== organizationId) {
+		throw new TRPCError({
+			code: "UNAUTHORIZED",
+			message: "You don't have access to this destination.",
 		});
 	}
 	return destination;
@@ -81,3 +95,10 @@ export const updateDestinationById = async (
 
 	return result[0];
 };
+
+export const findDestinationOptionsByOrganization = (organizationId: string) =>
+	db.query.destinations.findMany({
+		columns: { destinationId: true, name: true, encryptionEnabled: true },
+		where: eq(destinations.organizationId, organizationId),
+		orderBy: [desc(destinations.createdAt)],
+	});

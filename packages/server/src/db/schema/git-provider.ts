@@ -1,19 +1,24 @@
 import { relations } from "drizzle-orm";
-import { pgEnum, pgTable, text } from "drizzle-orm/pg-core";
+import { boolean, jsonb, pgEnum, pgTable, text } from "drizzle-orm/pg-core";
 import { nanoid } from "nanoid";
 import { z } from "zod";
 import { organization } from "./account";
+import { azureDevops } from "./azure-devops";
 import { bitbucket } from "./bitbucket";
 import { gitea } from "./gitea";
 import { github } from "./github";
 import { gitlab } from "./gitlab";
 import { user } from "./user";
 
+// Keyed by the provider's repo id (uuid on Bitbucket) so a rename can't lift the exclusion.
+export type ExcludedRepository = { id: string; name: string };
+
 export const gitProviderType = pgEnum("gitProviderType", [
 	"github",
 	"gitlab",
 	"bitbucket",
 	"gitea",
+	"azure-devops",
 ]);
 
 export const gitProvider = pgTable("git_provider", {
@@ -32,6 +37,13 @@ export const gitProvider = pgTable("git_provider", {
 	userId: text("userId")
 		.notNull()
 		.references(() => user.id, { onDelete: "cascade" }),
+	sharedWithOrganization: boolean("sharedWithOrganization")
+		.notNull()
+		.default(false),
+	excludedRepositories: jsonb("excludedRepositories")
+		.$type<ExcludedRepository[]>()
+		.notNull()
+		.default([]),
 });
 
 export const gitProviderRelations = relations(gitProvider, ({ one }) => ({
@@ -51,6 +63,10 @@ export const gitProviderRelations = relations(gitProvider, ({ one }) => ({
 		fields: [gitProvider.gitProviderId],
 		references: [gitea.gitProviderId],
 	}),
+	azureDevops: one(azureDevops, {
+		fields: [gitProvider.gitProviderId],
+		references: [azureDevops.gitProviderId],
+	}),
 	organization: one(organization, {
 		fields: [gitProvider.organizationId],
 		references: [organization.id],
@@ -62,5 +78,21 @@ export const gitProviderRelations = relations(gitProvider, ({ one }) => ({
 }));
 
 export const apiRemoveGitProvider = z.object({
+	gitProviderId: z.string().min(1),
+});
+
+export const apiToggleShareGitProvider = z.object({
+	gitProviderId: z.string().min(1),
+	sharedWithOrganization: z.boolean(),
+});
+
+export const apiUpdateRepositoryExclusions = z.object({
+	gitProviderId: z.string().min(1),
+	excludedRepositories: z
+		.array(z.object({ id: z.string().min(1), name: z.string().min(1) }))
+		.max(5000),
+});
+
+export const apiFindRepositoryExclusions = z.object({
 	gitProviderId: z.string().min(1),
 });

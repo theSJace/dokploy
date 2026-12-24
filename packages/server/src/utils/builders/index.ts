@@ -1,15 +1,29 @@
+import {
+	BUILD_TOKEN_REGEX,
+	isSafeBuildPath,
+} from "@dokploy/server/db/schema/utils";
+import { resolveServiceNetworks } from "@dokploy/server/services/network";
+import { findRegistryByIdWithCredentials } from "@dokploy/server/services/registry";
+import { calculateServiceResources } from "@dokploy/server/services/resource-limit-profile";
 import type { InferResultType } from "@dokploy/server/types/with";
 import type { CreateServiceOptions } from "dockerode";
 import { getRegistryTag, uploadImageRemoteCommand } from "../cluster/upload";
+import { buildDokployLabels } from "../docker/dokploy-labels";
 import {
-	calculateResources,
+	getSwarmServiceUpdateTimeoutMs,
+	waitForSwarmServiceUpdate,
+} from "../docker/swarm-update";
+import {
 	generateBindMounts,
 	generateConfigContainer,
 	generateFileMounts,
+	generateShmMount,
 	generateVolumeMounts,
 	prepareEnvironmentVariables,
 } from "../docker/utils";
+import { sleep } from "../process/execAsync";
 import { getRemoteDocker } from "../servers/remote-docker";
+import { withResolvedVaultRefs } from "../vault";
 import { getDockerCommand } from "./docker-file";
 import { getHerokuCommand } from "./heroku";
 import { getNixpacksCommand } from "./nixpacks";
@@ -28,18 +42,51 @@ export type ApplicationNested = InferResultType<
 		security: true;
 		redirects: true;
 		ports: true;
-		registry: true;
-		buildRegistry: true;
-		rollbackRegistry: true;
+		registry: { columns: { password: false } };
+		buildRegistry: { columns: { password: false } };
+		rollbackRegistry: { columns: { password: false } };
 		deployments: true;
 		environment: { with: { project: true } };
 	}
 >;
 
-export const getBuildCommand = async (application: ApplicationNested) => {
+const assertSafeBuildFields = (application: ApplicationNested) => {
+	const paths = {
+		buildPath: application.buildPath,
+		gitlabBuildPath: application.gitlabBuildPath,
+		giteaBuildPath: application.giteaBuildPath,
+		azureDevopsBuildPath: application.azureDevopsBuildPath,
+		bitbucketBuildPath: application.bitbucketBuildPath,
+		customGitBuildPath: application.customGitBuildPath,
+		dropBuildPath: application.dropBuildPath,
+		dockerfile: application.dockerfile,
+		dockerContextPath: application.dockerContextPath,
+		publishDirectory: application.publishDirectory,
+	};
+	const tokens = {
+		dockerBuildStage: application.dockerBuildStage,
+		railpackVersion: application.railpackVersion,
+		herokuVersion: application.herokuVersion,
+	};
+	const invalid = [
+		...Object.entries(paths).filter(([, v]) => v && !isSafeBuildPath(v)),
+		...Object.entries(tokens).filter(
+			([, v]) => v && !BUILD_TOKEN_REGEX.test(v),
+		),
+	].map(([field]) => field);
+	if (invalid.length > 0) {
+		throw new Error(
+			`Invalid build settings (${invalid.join(", ")}). Update them and deploy again.`,
+		);
+	}
+};
+
+export const getBuildCommand = async (rawApplication: ApplicationNested) => {
+	const application = await withResolvedVaultRefs(rawApplication);
 	let command = "";
 
 	if (application.sourceType !== "docker") {
+		assertSafeBuildFields(application);
 		const { buildType } = application;
 		switch (buildType) {
 			case "nixpacks":
@@ -75,29 +122,19 @@ export const getBuildCommand = async (application: ApplicationNested) => {
 };
 
 export const mechanizeDockerContainer = async (
-	application: ApplicationNested,
+	rawApplication: ApplicationNested,
+	withServiceMutation?: (
+		mutate: () => Promise<true>,
+	) => Promise<true | undefined>,
 ) => {
-	const {
-		appName,
-		env,
-		mounts,
-		cpuLimit,
-		memoryLimit,
-		memoryReservation,
-		cpuReservation,
-		command,
-		args,
-		ports,
-	} = application;
+	const application = await withResolvedVaultRefs(rawApplication);
+	const { appName, env, mounts, shmSize, command, args, ports } = application;
 
-	const resources = calculateResources({
-		memoryLimit,
-		memoryReservation,
-		cpuLimit,
-		cpuReservation,
-	});
+	const resources = await calculateServiceResources(application, "application");
 
 	const volumesMount = generateVolumeMounts(mounts);
+
+	const resolvedNetworks = await resolveServiceNetworks(application);
 
 	const {
 		HealthCheck,
@@ -107,10 +144,10 @@ export const mechanizeDockerContainer = async (
 		Mode,
 		RollbackConfig,
 		UpdateConfig,
-		Networks,
 		StopGracePeriod,
 		EndpointSpec,
 		Ulimits,
+		LogDriver,
 	} = generateConfigContainer(application);
 
 	const bindsMount = generateBindMounts(mounts);
@@ -121,8 +158,8 @@ export const mechanizeDockerContainer = async (
 		application.environment.env,
 	);
 
-	const image = getImageName(application);
-	const authConfig = getAuthConfig(application);
+	const image = await getImageName(application);
+	const authConfig = await getAuthConfig(application);
 	const docker = await getRemoteDocker(application.serverId);
 
 	const settings: CreateServiceOptions = {
@@ -133,7 +170,16 @@ export const mechanizeDockerContainer = async (
 				HealthCheck,
 				Image: image,
 				Env: envVariables,
-				Mounts: [...volumesMount, ...bindsMount, ...filesMount],
+				Mounts: [
+					...volumesMount,
+					...bindsMount,
+					...filesMount,
+					...generateShmMount(shmSize, [
+						...volumesMount,
+						...bindsMount,
+						...filesMount,
+					]),
+				],
 				...(StopGracePeriod !== null &&
 					StopGracePeriod !== undefined && { StopGracePeriod }),
 				...(command && {
@@ -144,9 +190,21 @@ export const mechanizeDockerContainer = async (
 						Args: args,
 					}),
 				...(Ulimits && { Ulimits }),
-				Labels,
+				Labels: {
+					...Labels,
+					...buildDokployLabels({
+						organizationId: application.environment.project.organizationId,
+						projectId: application.environment.projectId,
+						projectName: application.environment.project.name,
+						environmentId: application.environmentId,
+						environmentName: application.environment.name,
+						applicationId: application.applicationId,
+						applicationName: application.name,
+					}),
+				},
 			},
-			Networks,
+			...(LogDriver && { LogDriver }),
+			Networks: resolvedNetworks,
 			RestartPolicy,
 			Placement,
 			Resources: {
@@ -168,25 +226,105 @@ export const mechanizeDockerContainer = async (
 		UpdateConfig,
 	};
 
-	try {
-		const service = docker.getService(appName);
-		const inspect = await service.inspect();
-
-		await service.update({
-			version: Number.parseInt(inspect.Version.Index),
-			...settings,
-			TaskTemplate: {
-				...settings.TaskTemplate,
-				ForceUpdate: inspect.Spec.TaskTemplate.ForceUpdate + 1,
-			},
-		});
-	} catch (error) {
+	const service = docker.getService(appName);
+	const inspect = await service.inspect().catch((error) => {
 		console.log(error);
-		await docker.createService(settings);
+		return null;
+	});
+	const forceUpdate = inspect
+		? Number(inspect.Spec.TaskTemplate.ForceUpdate ?? 0) + 1
+		: 0;
+	const hadRunningTasks = inspect
+		? await docker
+				.listTasks({
+					filters: JSON.stringify({
+						service: [appName],
+						"desired-state": ["running"],
+					}),
+				})
+				.then((tasks) => tasks.length > 0)
+				.catch(() => true)
+		: false;
+
+	const mutateService = async () => {
+		if (inspect) {
+			await service.update({
+				version: Number(inspect.Version.Index),
+				...settings,
+				// Dokploy sets no service-level labels of its own. A service update
+				// replaces the whole spec, so labels added outside Dokploy (e.g.
+				// traefik.* for the Swarm provider) are dropped unless carried over.
+				Labels: inspect.Spec?.Labels ?? {},
+				TaskTemplate: {
+					...settings.TaskTemplate,
+					ForceUpdate: forceUpdate,
+				},
+			});
+		} else if (authConfig) {
+			await docker.createService(authConfig, settings);
+		} else {
+			await docker.createService(settings);
+		}
+		return true as const;
+	};
+	const applied = withServiceMutation
+		? await withServiceMutation(mutateService)
+		: await mutateService();
+	if (!applied) return false as const;
+
+	// Swarm only reports a task it can't place (e.g. insufficient resources) on the task itself.
+	const deadline = Date.now() + 3000;
+	while (Date.now() < deadline) {
+		const tasks = await docker.listTasks({
+			filters: JSON.stringify({
+				service: [appName],
+				"desired-state": ["running"],
+			}),
+		});
+		const newTasks = tasks.filter(
+			(task) => (task.Spec?.ForceUpdate ?? 0) === forceUpdate,
+		);
+		const unscheduled = newTasks.find(
+			(task) => task.Status?.State === "pending" && task.Status?.Err,
+		);
+		if (unscheduled) {
+			throw new Error(
+				`Swarm could not start the new version: ${unscheduled.Status.Err}. Lower the memory/CPU reservation or free resources on the server.`,
+			);
+		}
+		const scheduled =
+			newTasks.length > 0 &&
+			newTasks.every(
+				(task) => !["new", "allocated", "pending"].includes(task.Status?.State),
+			);
+		if (scheduled) break;
+		await sleep(300);
 	}
+
+	if (
+		!inspect ||
+		!hadRunningTasks ||
+		settings.Mode?.ReplicatedJob ||
+		settings.Mode?.GlobalJob
+	) {
+		return;
+	}
+
+	await waitForSwarmServiceUpdate(docker, service, {
+		expectedForceUpdate: forceUpdate,
+		previousVersion: Number(inspect.Version.Index),
+		timeoutMs: getSwarmServiceUpdateTimeoutMs({
+			replicas:
+				settings.Mode?.Replicated?.Replicas ??
+				inspect.ServiceStatus?.DesiredTasks ??
+				1,
+			rollbackConfig: settings.RollbackConfig,
+			updateConfig: settings.UpdateConfig,
+		}),
+	});
 };
 
-const getImageName = (application: ApplicationNested) => {
+const getImageName = async (application: ApplicationNested) => {
 	const { appName, sourceType, dockerImage, registry, buildRegistry } =
 		application;
 	const imageName = `${appName}:latest`;
@@ -195,18 +333,18 @@ const getImageName = (application: ApplicationNested) => {
 	}
 
 	if (registry) {
-		const registryTag = getRegistryTag(registry, imageName);
-		return registryTag;
+		const r = await findRegistryByIdWithCredentials(registry.registryId);
+		return getRegistryTag(r, imageName);
 	}
 	if (buildRegistry) {
-		const registryTag = getRegistryTag(buildRegistry, imageName);
-		return registryTag;
+		const r = await findRegistryByIdWithCredentials(buildRegistry.registryId);
+		return getRegistryTag(r, imageName);
 	}
 
 	return imageName;
 };
 
-export const getAuthConfig = (application: ApplicationNested) => {
+export const getAuthConfig = async (application: ApplicationNested) => {
 	const {
 		registry,
 		buildRegistry,
@@ -218,23 +356,21 @@ export const getAuthConfig = (application: ApplicationNested) => {
 
 	if (sourceType === "docker") {
 		if (username && password) {
-			return {
-				password,
-				username,
-				serveraddress: registryUrl || "",
-			};
+			return { password, username, serveraddress: registryUrl || "" };
 		}
 	} else if (registry) {
+		const r = await findRegistryByIdWithCredentials(registry.registryId);
 		return {
-			password: registry.password,
-			username: registry.username,
-			serveraddress: registry.registryUrl,
+			password: r.password,
+			username: r.username,
+			serveraddress: r.registryUrl,
 		};
 	} else if (buildRegistry) {
+		const r = await findRegistryByIdWithCredentials(buildRegistry.registryId);
 		return {
-			password: buildRegistry.password,
-			username: buildRegistry.username,
-			serveraddress: buildRegistry.registryUrl,
+			password: r.password,
+			username: r.username,
+			serveraddress: r.registryUrl,
 		};
 	}
 
