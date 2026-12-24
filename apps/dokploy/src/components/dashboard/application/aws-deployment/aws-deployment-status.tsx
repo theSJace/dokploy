@@ -13,12 +13,7 @@ import {
 import { toast } from "sonner";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import {
-	Card,
-	CardContent,
-	CardHeader,
-	CardTitle,
-} from "~/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "~/components/ui/card";
 import { api } from "~/utils/api";
 
 interface Props {
@@ -72,7 +67,9 @@ export const AwsDeploymentStatus = ({ applicationId }: Props) => {
 
 	if (!config) return null;
 
-	const status = statusConfig[config.status as keyof typeof statusConfig] || statusConfig.pending;
+	const status =
+		statusConfig[config.status as keyof typeof statusConfig] ||
+		statusConfig.pending;
 	const liveUrl = config.subdomain
 		? `https://${config.subdomain}`
 		: config.cloudfrontDomainName
@@ -173,8 +170,8 @@ export const AwsDeploymentStatus = ({ applicationId }: Props) => {
 				{/* Note about CloudFront propagation */}
 				{config.status === "active" && config.subdomain && (
 					<p className="text-xs text-muted-foreground">
-						DNS changes may take up to 60 seconds to propagate.
-						CloudFront distributions can take 5–15 minutes to fully deploy.
+						DNS changes may take up to 60 seconds to propagate. CloudFront
+						distributions can take 5–15 minutes to fully deploy.
 					</p>
 				)}
 
