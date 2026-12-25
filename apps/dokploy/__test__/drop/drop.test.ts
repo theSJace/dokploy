@@ -23,6 +23,7 @@ vi.mock("@dokploy/server/constants", async (importOriginal) => {
 });
 
 const baseApp: ApplicationNested = {
+	deploymentTarget: "server",
 	railpackVersion: "0.15.4",
 	applicationId: "",
 	assignedTo: null,

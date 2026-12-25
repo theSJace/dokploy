@@ -2,6 +2,7 @@ export * from "./account";
 export * from "./agent-metric";
 export * from "./ai";
 export * from "./application";
+export * from "./aws-deployment";
 export * from "./audit-log";
 export * from "./azure-devops";
 export * from "./backups";

@@ -299,3 +299,20 @@ export const writeFileRemote = async (
 export const sleep = (ms: number) => {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 };
+
+export async function withServerSftp<T>(
+	serverId: string,
+	use: (sftp: SFTPWrapper) => Promise<T>,
+) {
+	const server = await findServerById(serverId);
+	if (!server.sshKeyId) throw new Error("No SSH key available for this server");
+	const { channel } = await openSshChannel<SFTPWrapper>(
+		server,
+		(client, done) => client.sftp(done),
+	);
+	try {
+		return await use(channel);
+	} finally {
+		channel.end();
+	}
+}

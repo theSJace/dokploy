@@ -836,6 +836,15 @@ export const applicationRouter = createTRPCRouter({
 	update: protectedProcedure
 		.input(apiUpdateApplication)
 		.mutation(async ({ input, ctx }) => {
+			if (
+				input.deploymentTarget !== undefined &&
+				ctx.user.role !== "owner" &&
+				ctx.user.role !== "admin"
+			)
+				throw new TRPCError({
+					code: "FORBIDDEN",
+					message: "Only administrators may change the deployment target",
+				});
 			await checkServicePermissionAndAccess(ctx, input.applicationId, {
 				service: ["create"],
 			});

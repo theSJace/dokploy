@@ -1,0 +1,787 @@
+// node --experimental-strip-types packages/server/tests/aws-static.test.mjs
+// Exercise production modules with in-memory AWS, tRPC and DB boundaries.
+
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+const calls = [];
+let stackOwner = "site-abc123";
+let stackStatus;
+let missingStack = false;
+let missingOutputs = false;
+let collision = false;
+const uploaded = [];
+let headCount = 0,
+	peakHeads = 0;
+let conflict = false;
+let templates;
+let inFlight = 0;
+let peak = 0;
+const site = {
+	awsDeploymentId: "site-abc123",
+	applicationId: "site",
+	awsSecretAccessKey: "dummy",
+	awsAccessKeyId: "dummy-id",
+	s3BucketName: "bucket",
+	status: "active",
+};
+let deny = false;
+let failUpload = false;
+let rolledBack = true;
+const procedure = { input: () => ({ query: (f) => f, mutation: (f) => f }) };
+class Client {
+	async send(command) {
+		const name = command.constructor.name;
+		calls.push(name);
+		if (name === "DescribeStacksCommand" && missingStack)
+			throw Object.assign(Error("Stack does not exist"), {
+				name: "ValidationError",
+			});
+		if (name === "DescribeStacksCommand")
+			return {
+				Stacks: [
+					{
+						StackStatus:
+							stackStatus ??
+							(rolledBack ? "ROLLBACK_COMPLETE" : "CREATE_COMPLETE"),
+						Tags: [{ Key: "DokployDeployment", Value: stackOwner }],
+						StackId: "unique-id",
+						StackName: site.cfStackName,
+						Outputs: missingOutputs
+							? []
+							: [
+									{
+										OutputKey: "BucketName",
+										OutputValue: templates.bucketName,
+									},
+									{ OutputKey: "DistributionId", OutputValue: "cdn" },
+									{
+										OutputKey: "CloudFrontDomain",
+										OutputValue: "cdn.example.org",
+									},
+								],
+					},
+				],
+			};
+		if (name === "DeleteStackCommand")
+			assert.equal(command.input.StackName, "unique-id");
+		if (name === "UpdateStackCommand" && stackStatus)
+			throw Object.assign(Error("No updates are to be performed"), {
+				name: "ValidationError",
+			});
+		if (name === "CreateStackCommand") {
+			rolledBack = false;
+			return { StackId: "unique-id" };
+		}
+		if (name === "ListHostedZonesCommand")
+			return command.input.Marker
+				? { HostedZones: [{ Name: "example.org.", Id: "zone" }] }
+				: { NextMarker: "page2" };
+		if (name === "ListResourceRecordSetsCommand")
+			return {
+				ResourceRecordSets: conflict
+					? [
+							{
+								Name: "site.example.org.",
+								Type: "A",
+								ResourceRecords: [{ Value: "192.0.2.1" }],
+							},
+						]
+					: [],
+			};
+		if (name === "ChangeResourceRecordSetsCommand")
+			assert.equal(command.input.ChangeBatch.Changes[0].Action, "CREATE");
+		if (name === "ListObjectsV2Command")
+			return {
+				Contents: [
+					{ Key: "old.html" },
+					{ Key: "manual.html" },
+					...(collision ? [{ Key: "index.html" }] : []),
+				],
+			};
+		if (name === "HeadObjectCommand") {
+			peakHeads = Math.max(peakHeads, ++headCount);
+			await Promise.resolve();
+			--headCount;
+		}
+		if (name === "HeadObjectCommand")
+			return {
+				Metadata:
+					command.input.Key === "old.html"
+						? { dokploy: site.awsDeploymentId }
+						: {},
+			};
+		if (name === "DeleteObjectsCommand")
+			assert.deepEqual(command.input.Delete.Objects, [{ Key: "old.html" }]);
+		return {};
+	}
+}
+const find = async () => ({ ...site });
+let locked = false;
+const mocks = {
+	applications: {},
+	db: {
+		transaction: async (fn) => {
+			if (locked) throw Error("already locked");
+			locked = true;
+			try {
+				return await fn({
+					update: () => ({ set: () => ({ where: () => {} }) }),
+					delete: () => ({ where: () => {} }),
+					select: () => ({
+						from: () => ({ where: () => ({ for: () => [site] }) }),
+					}),
+				});
+			} finally {
+				locked = false;
+			}
+		},
+		query: { awsDeployments: { findFirst: find } },
+		update: () => ({
+			set: (data) => ({
+				where: () => ({ returning: () => [Object.assign(site, data)] }),
+			}),
+		}),
+	},
+	awsDeployments: {},
+	eq: () => null,
+	and: () => null,
+	ne: () => null,
+	or: () => null,
+	lt: () => null,
+	provisionExpired: () => false,
+	withServerSftp: () => null,
+	TRPCError: Error,
+	default: { lookup: () => null },
+	synthesizeStaticSiteTemplate: (params) => {
+		templates = params;
+		return "{}";
+	},
+	CloudFormationClient: Client,
+	S3Client: Client,
+	Route53Client: Client,
+	CloudFrontClient: Client,
+	waitUntilStackDeleteComplete: async () => calls.push("wait"),
+	Upload: class {
+		constructor({ params }) {
+			this.body = params.Body;
+			uploaded.push(params.Key);
+		}
+		async done() {
+			peak = Math.max(peak, ++inFlight);
+			for await (const chunk of this.body) assert.ok(chunk.length);
+			--inFlight;
+			calls.push("upload");
+			if (failUpload) throw Error("upload failed");
+		}
+	},
+	adminProcedure: procedure,
+	protectedProcedure: procedure,
+	createTRPCRouter: (r) => r,
+	z: { object: () => null, string: () => ({ min: () => null }) },
+	findApplicationById: async () => ({
+		environment: { project: { organizationId: "org" } },
+	}),
+	findAwsDeploymentByApplicationId: find,
+	checkServiceAccess: async (...args) => {
+		assert.equal(args[0].user.id, "m");
+		assert.equal(args[0].session.activeOrganizationId, "org");
+		assert.deepEqual(args.slice(1), ["site", "read"]);
+		if (deny) throw Error("denied");
+	},
+	quote: (args) => args.join(" "),
+};
+for (const n of [
+	"apiCreateAwsDeployment",
+	"apiRemoveAwsDeployment",
+	"apiFindAwsDeployment",
+	"createAwsDeployment",
+	"findAwsDeploymentById",
+	"getBuildAppDirectory",
+	"provisionAWSInfrastructure",
+	"removeAwsDeployment",
+	"scanRepository",
+	"updateAwsDeployment",
+])
+	mocks[n] = () => site;
+const commands = [
+	"CreateStack",
+	"DeleteStack",
+	"DescribeStacks",
+	"UpdateStack",
+	"CreateInvalidation",
+	"ChangeResourceRecordSets",
+	"ListHostedZones",
+	"ListResourceRecordSets",
+	"DeleteObjects",
+	"ListObjectsV2",
+	"HeadObject",
+];
+globalThis.awsFixture = mocks;
+const source =
+	Object.keys(mocks)
+		.map(
+			(n) =>
+				"export { " +
+				(n === "default" ? "mime" : n) +
+				" as " +
+				n +
+				" }; const " +
+				(n === "default" ? "mime" : n) +
+				"=globalThis.awsFixture." +
+				n +
+				";",
+		)
+		.join("\n") +
+	commands
+		.map(
+			(n) =>
+				"export class " +
+				n +
+				"Command { constructor(input){this.input=input} }",
+		)
+		.join("\n");
+const hooks = registerHooks({
+	resolve(name, ctx, next) {
+		if (
+			/^(?:@aws-sdk\/|@dokploy\/|@trpc\/|@\/server\/|drizzle-orm$|mime-types$|zod$|shell-quote$|\.\/aws-cdk-stack$)/.test(
+				name,
+			)
+		)
+			return {
+				shortCircuit: true,
+				url: `data:text/javascript,${encodeURIComponent(source)}`,
+			};
+		return next(name, ctx);
+	},
+});
+const service = await import("../src/services/aws-deployment.ts");
+const { awsDeploymentRouter: router } = await import(
+	"../../../apps/dokploy/server/api/routers/aws-deployment.ts"
+);
+const build = existsSync(
+	new URL("../src/services/static-build.ts", import.meta.url),
+)
+	? await import("../src/services/static-build.ts")
+	: null;
+hooks.deregister();
+delete globalThis.awsFixture;
+process.env.DOKPLOY_AWS_ENCRYPTION_KEY = randomBytes(32).toString("base64");
+if (service.sealAwsCredentials)
+	Object.assign(site, service.sealAwsCredentials(site));
+const { scanRepository } = await import("../src/services/repo-scanner.ts");
+const dir = mkdtempSync(path.join(tmpdir(), "aws-test-"));
+test.after(() => rmSync(dir, { recursive: true, force: true }));
+const sync = () => service.syncStaticFilesWithS3(site, dir, () => {});
+test("service permissions and credential-free responses", async () => {
+	const query = (role) =>
+		router.getByApplicationId({
+			input: { applicationId: "site" },
+			ctx: {
+				user: { role, id: "m" },
+				session: { activeOrganizationId: "org" },
+			},
+		});
+	deny = true;
+	try {
+		await assert.rejects(query("member"), /denied/);
+	} finally {
+		deny = false;
+	}
+	for (const role of ["member", "admin"]) {
+		const config = await query(role);
+		assert.equal(config.status, "active");
+		for (const key of ["awsAccessKeyId", "awsSecretAccessKey"])
+			assert.equal(key in config, false);
+	}
+});
+test("empty output leaves S3 untouched", async () => {
+	calls.length = 0;
+	await assert.rejects(sync(), /empty/);
+	assert.deepEqual(calls, []);
+});
+test("failed replacements never trigger stale deletion", async () => {
+	writeFileSync(path.join(dir, "index.html"), "new");
+	calls.length = 0;
+	failUpload = true;
+	try {
+		await assert.rejects(sync(), /upload failed/);
+	} finally {
+		failUpload = false;
+	}
+	assert.deepEqual(calls, [
+		"ListObjectsV2Command",
+		"HeadObjectCommand",
+		"HeadObjectCommand",
+		"upload",
+	]);
+});
+test("successful replacement precedes stale deletion", async () => {
+	calls.length = 0;
+	await sync();
+	assert.deepEqual(calls, [
+		"ListObjectsV2Command",
+		"HeadObjectCommand",
+		"HeadObjectCommand",
+		"upload",
+		"DeleteObjectsCommand",
+	]);
+});
+test("an errored deployment retries the failed initial stack before S3", async () => {
+	calls.length = 0;
+	Object.assign(site, {
+		status: "error",
+		cfStackName: "dokploy-example-abc123",
+		cfStackId: "unique-id",
+	});
+	await service.deployStaticToAWS({ ...site }, "example", dir, () => {});
+	assert.deepEqual(calls.slice(0, 7), [
+		"DescribeStacksCommand",
+		"DeleteStackCommand",
+		"wait",
+		"CreateStackCommand",
+		"DescribeStacksCommand",
+		"DescribeStacksCommand",
+		"ListObjectsV2Command",
+	]);
+	assert.equal(site.status, "active");
+});
+test("build tools follow the requested site and isolate build scripts", () => {
+	assert.ok(build);
+	for (const command of ["hugo --minify", "bundle exec jekyll build", ""])
+		assert.doesNotMatch(build.staticRecipe(command, "dist"), /npm install/);
+	const recipe = build.staticRecipe("npm run build", "dist");
+	assert.match(recipe, /if .*package.json.*--ignore-scripts/);
+	assert.match(recipe, /RUN --network=none .*npm run build/);
+	assert.throws(() => build.staticRecipe("", "../outside"));
+});
+test("remote output comes from this build and the local copy is removed", async () => {
+	assert.ok(build);
+	let temp;
+	let remote;
+	await build.withStaticOutput({
+		code: "/srv/app",
+		root: "/srv/app",
+		directory: "dist",
+		command: "",
+		log: "/log",
+		run: async (cmd) => {
+			if (!remote) remote = cmd.match(/dest=([\w/-]+)/)[1];
+			else assert.ok(cmd.includes(remote));
+		},
+		download: async (from, to) => {
+			assert.equal(from, remote);
+			temp = to;
+			await build.downloadOutput(
+				{
+					readdir: (_p, cb) =>
+						cb(null, [
+							{
+								filename: "index.html",
+								attrs: { isDirectory: () => false, isFile: () => true },
+							},
+						]),
+					fastGet: (src, dest, cb) => {
+						assert.equal(src, `${remote}/index.html`);
+						writeFileSync(dest, "remote");
+						cb();
+					},
+				},
+				from,
+				to,
+			);
+		},
+		publish: async (local) =>
+			assert.equal(
+				readFileSync(path.join(local, "index.html"), "utf8"),
+				"remote",
+			),
+	});
+	assert.equal(existsSync(temp), false);
+});
+test("stack updates require the original ARN and owner tag", async () => {
+	calls.length = 0;
+	stackOwner = "another";
+	try {
+		await assert.rejects(
+			service.provisionAWSInfrastructure(
+				site.awsDeploymentId,
+				"example",
+				() => {},
+			),
+			/does not belong/,
+		);
+	} finally {
+		stackOwner = site.awsDeploymentId;
+	}
+	assert.deepEqual(calls, ["DescribeStacksCommand"]);
+});
+test("encrypted values are bound to the application", async () => {
+	assert.notEqual(site.awsSecretAccessKey, "dummy");
+	await assert.rejects(
+		service.syncStaticFilesWithS3(
+			{ ...site, applicationId: "other" },
+			dir,
+			() => {},
+		),
+	);
+});
+test("no-change rollback recovery uses valid bounded resource names", async () => {
+	Object.assign(site, {
+		cfStackName: null,
+		s3BucketName: null,
+		subdomain: null,
+	});
+	stackStatus = "UPDATE_ROLLBACK_COMPLETE";
+	try {
+		await service.provisionAWSInfrastructure(
+			site.awsDeploymentId,
+			"HELLO__".repeat(22),
+			() => {},
+		);
+	} finally {
+		stackStatus = undefined;
+	}
+	assert.match(templates.bucketName, /^[a-z0-9-]{3,63}$/);
+	assert.equal(site.status, "active");
+	assert.equal(
+		service.provisionExpired({
+			status: "provisioning",
+			updatedAt: new Date(0),
+		}),
+		true,
+	);
+});
+test("alias creation follows pagination and refuses occupied names", async () => {
+	calls.length = 0;
+	conflict = true;
+	try {
+		await assert.rejects(
+			service.provisionRoute53Subdomain(site, "site.example.org", "target.net"),
+			/already belongs/,
+		);
+	} finally {
+		conflict = false;
+	}
+	assert.deepEqual(calls, [
+		"ListHostedZonesCommand",
+		"ListHostedZonesCommand",
+		"ListResourceRecordSetsCommand",
+	]);
+	await service.provisionRoute53Subdomain(
+		site,
+		"site.example.org",
+		"target.net",
+	);
+	assert.equal(calls.at(-1), "ChangeResourceRecordSetsCommand");
+});
+test("site output refuses secrets and root config files", async () => {
+	for (const name of [".npmrc", "credentials.pem", "package.json"]) {
+		const file = path.join(dir, name);
+		writeFileSync(file, "fixture");
+		try {
+			await assert.rejects(
+				service.syncStaticFilesWithS3(
+					{ ...site, publishDirectory: "." },
+					dir,
+					() => {},
+				),
+			);
+		} finally {
+			rmSync(file);
+		}
+	}
+});
+test("uploads are bounded and async logging errors are observed", async () => {
+	for (let i = 0; i < 18; i++)
+		writeFileSync(path.join(dir, i + ".html"), "doc");
+	peak = 0;
+	await sync();
+	assert.ok(peak > 0 && peak <= 8);
+	const seen = [];
+	await service.syncStaticFilesWithS3(site, dir, async (msg) => {
+		await Promise.resolve();
+		seen.push(msg);
+	});
+	assert.match(seen.at(-1), /Sync complete/);
+});
+test("scanner uses remote config, distinguishes SSR, and reports missing clones", async () => {
+	await assert.rejects(scanRepository(path.join(dir, "missing")), /cloned/);
+	for (const output of ["standalone", "export"]) {
+		const remote = {
+			readdir: (_dir, cb) =>
+				cb(
+					null,
+					["package.json", "next.config.js"].map((filename) => ({
+						filename,
+						attrs: { isFile: () => true, isDirectory: () => false },
+					})),
+				),
+			readFile: (file, cb) =>
+				cb(
+					null,
+					Buffer.from(
+						file.endsWith("json")
+							? '{"dependencies":{"next":"15"}}'
+							: 'export default { output: "' + output + '" }',
+					),
+				),
+		};
+		const result = await scanRepository("/remote", remote);
+		assert.equal(
+			result.recommendedDeploymentTarget,
+			output === "export" ? "aws_static" : "server",
+		);
+	}
+});
+test("incomplete outputs cannot prune the previous release", async () => {
+	const partial = mkdtempSync(path.join(dir, "partial-"));
+	try {
+		writeFileSync(path.join(partial, "asset.js"), "");
+		calls.length = 0;
+		await assert.rejects(
+			service.syncStaticFilesWithS3(site, partial, () => {}),
+			/index.html/,
+		);
+		assert.deepEqual(calls, []);
+	} finally {
+		rmSync(partial, { recursive: true });
+	}
+});
+test("publishing rejects stale settings and overlapping deployments", async () => {
+	calls.length = 0;
+	await assert.rejects(
+		service.deployStaticToAWS(
+			{ ...site, updatedAt: new Date(0) },
+			"site",
+			dir,
+			() => {},
+		),
+		/settings changed/,
+	);
+	assert.deepEqual(calls, []);
+	let checked = false;
+	await service.deployStaticToAWS({ ...site }, "site", dir, async () => {
+		if (!checked) {
+			checked = true;
+			await assert.rejects(
+				service.deployStaticToAWS({ ...site }, "site", dir, () => {}),
+				/already locked/,
+			);
+		}
+	});
+	assert.ok(checked);
+});
+test("stack creation can recover the missing ARN by matching persisted name and owner", async () => {
+	site.cfStackId = null;
+	stackStatus = "CREATE_COMPLETE";
+	try {
+		await service.provisionAWSInfrastructure(
+			site.awsDeploymentId,
+			"site",
+			() => {},
+		);
+		assert.equal(site.cfStackId, "unique-id");
+	} finally {
+		stackStatus = undefined;
+	}
+	await assert.rejects(service.removeAwsDeployment(site.awsDeploymentId));
+});
+test("framework detection takes precedence over generic tooling", async () => {
+	const project = mkdtempSync(path.join(dir, "repo-"));
+	try {
+		const write = (file, data) =>
+			writeFileSync(path.join(project, file), JSON.stringify(data));
+		write("package.json", {
+			dependencies: { "@sveltejs/kit": "2", vite: "5" },
+		});
+		assert.equal(
+			(await scanRepository(project)).recommendedDeploymentTarget,
+			"server",
+		);
+		write("package.json", {
+			name: "@org/site",
+			dependencies: { "@angular/core": "19" },
+		});
+		write("angular.json", {
+			projects: {
+				web: {
+					architect: {
+						build: {
+							builder: "@angular/build:application",
+							options: { outputPath: "dist/custom" },
+						},
+					},
+				},
+			},
+		});
+		assert.equal(
+			(await scanRepository(project)).recommendedPublishDirectory,
+			"dist/custom/browser",
+		);
+		write("Gemfile", "");
+		write("_config.yml", "");
+		assert.equal((await scanRepository(project)).detectedType, "jekyll");
+	} finally {
+		rmSync(project, { recursive: true });
+	}
+});
+test("dependency installation is offline and build excludes repository metadata", () => {
+	for (const pattern of [".git", ".gitignore", "README*", "LICENSE*"])
+		assert.ok(
+			build.staticRecipe("", ".").includes("--exclude=" + pattern + " "),
+		);
+	assert.match(
+		build.staticRecipe("npm run build", "dist"),
+		/RUN --network=none .*npm install --offline/,
+	);
+	assert.match(
+		build.staticRecipe("bundle exec jekyll build", "_site"),
+		/RUN --network=none bundle install --local/,
+	);
+	assert.match(
+		build.staticRecipe("", "."),
+		/--exclude=.gitignore .*--exclude=README/,
+	);
+});
+test("foreign collisions stop every upload, assets finish before the entry point", async () => {
+	uploaded.length = 0;
+	collision = true;
+	try {
+		await assert.rejects(sync(), /unowned/);
+	} finally {
+		collision = false;
+	}
+	assert.deepEqual(uploaded, []);
+	failUpload = true;
+	try {
+		await assert.rejects(sync(), /upload failed/);
+	} finally {
+		failUpload = false;
+	}
+	assert.ok(!uploaded.includes("index.html"));
+	await sync();
+	assert.equal(uploaded.at(-1), "index.html");
+	assert.ok(peakHeads > 1 && peakHeads <= 8);
+});
+test("reserved stack names require verified absence before removal", async () => {
+	const original = { ...site };
+	try {
+		Object.assign(site, {
+			cfStackId: null,
+			cloudfrontDistributionId: null,
+			route53HostedZoneId: null,
+			status: "error",
+		});
+		await assert.rejects(service.removeAwsDeployment(site.awsDeploymentId));
+		missingStack = true;
+		assert.equal(
+			(await service.removeAwsDeployment(site.awsDeploymentId)).awsDeploymentId,
+			site.awsDeploymentId,
+		);
+	} finally {
+		missingStack = false;
+		Object.assign(site, original);
+	}
+});
+test("reconfiguration preserves account, region and DNS identity", async () => {
+	const original = { ...site };
+	try {
+		Object.assign(site, {
+			awsRegion: "us-west-2",
+			subdomain: "a.example.org",
+			parentDomain: null,
+		});
+		const settings = {
+			awsRegion: site.awsRegion,
+			subdomain: site.subdomain,
+			parentDomain: null,
+			awsAccessKeyId: "new",
+			awsSecretAccessKey: "new",
+		};
+		for (const changes of [
+			{ awsRegion: "us-east-1" },
+			{ subdomain: null },
+			{ subdomain: "b.example.org" },
+		]) {
+			await assert.rejects(
+				service.updateAwsDeployment(site.awsDeploymentId, {
+					...settings,
+					...changes,
+				}),
+				/Clean up/,
+			);
+		}
+		missingStack = true;
+		await assert.rejects(
+			service.updateAwsDeployment(site.awsDeploymentId, { ...settings }),
+			/does not exist/,
+		);
+		missingStack = false;
+		await service.updateAwsDeployment(site.awsDeploymentId, { ...settings });
+	} finally {
+		missingStack = false;
+		Object.assign(site, original);
+	}
+});
+test("incomplete CloudFormation outputs cannot activate a site", async () => {
+	stackStatus = "CREATE_COMPLETE";
+	missingOutputs = true;
+	try {
+		await assert.rejects(
+			service.provisionAWSInfrastructure(
+				site.awsDeploymentId,
+				"site",
+				() => {},
+			),
+		);
+		assert.equal(site.status, "error");
+	} finally {
+		missingOutputs = false;
+		stackStatus = undefined;
+	}
+});
+test("scanner reads only listed regular Angular configs and never publishes generic server output", async () => {
+	let pkg = { dependencies: { "@angular/core": "19" } };
+	const reads = [];
+	const remote = {
+		readdir: (_, cb) =>
+			cb(null, [
+				{
+					filename: "package.json",
+					attrs: { isFile: () => true, isDirectory: () => false },
+				},
+				{
+					filename: "angular.json",
+					attrs: { isFile: () => false, isDirectory: () => false },
+				},
+			]),
+		readFile: (file, cb) => {
+			reads.push(file);
+			cb(null, Buffer.from(JSON.stringify(pkg)));
+		},
+	};
+	await scanRepository("/repo", remote);
+	assert.deepEqual(reads, ["/repo/package.json"]);
+	for (const build of [
+		"tsc",
+		"tsc --outDir ../private",
+		"builder --dest /etc",
+	]) {
+		pkg = { scripts: { build }, dependencies: { "@nestjs/core": "10" } };
+		const result = await scanRepository("/repo", remote);
+		assert.equal(result.recommendedDeploymentTarget, "server");
+		assert.equal(result.recommendedPublishDirectory, null);
+	}
+});

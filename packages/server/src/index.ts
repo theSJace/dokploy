@@ -11,6 +11,8 @@ export * from "./services/account-deletion";
 export * from "./services/admin";
 export * from "./services/agent-metrics";
 export * from "./services/application";
+export * from "./services/aws-deployment";
+export * from "./services/repo-scanner";
 export * from "./services/azure-devops";
 export * from "./services/backup";
 export * from "./services/bitbucket";
