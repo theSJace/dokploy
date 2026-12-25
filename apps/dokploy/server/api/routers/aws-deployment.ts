@@ -64,10 +64,6 @@ export const awsDeploymentRouter = createTRPCRouter({
 					s3BucketName: input.s3BucketName ?? null,
 					// Reset provisioning state so re-provisioning picks up changes
 					status: "pending",
-
-					cloudfrontDistributionId: null,
-					cloudfrontDomainName: null,
-					route53HostedZoneId: null,
 				});
 				return;
 			}

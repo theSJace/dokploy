@@ -18,6 +18,12 @@ import test from "node:test";
 const calls = [];
 let stackOwner = "site-abc123";
 let stackStatus;
+let missingStack = false;
+let missingOutputs = false;
+let collision = false;
+const uploaded = [];
+let headCount = 0,
+	peakHeads = 0;
 let conflict = false;
 let templates;
 let inFlight = 0;
@@ -38,6 +44,10 @@ class Client {
 	async send(command) {
 		const name = command.constructor.name;
 		calls.push(name);
+		if (name === "DescribeStacksCommand" && missingStack)
+			throw Object.assign(Error("Stack does not exist"), {
+				name: "ValidationError",
+			});
 		if (name === "DescribeStacksCommand")
 			return {
 				Stacks: [
@@ -48,7 +58,19 @@ class Client {
 						Tags: [{ Key: "DokployDeployment", Value: stackOwner }],
 						StackId: "unique-id",
 						StackName: site.cfStackName,
-						Outputs: [],
+						Outputs: missingOutputs
+							? []
+							: [
+									{
+										OutputKey: "BucketName",
+										OutputValue: templates.bucketName,
+									},
+									{ OutputKey: "DistributionId", OutputValue: "cdn" },
+									{
+										OutputKey: "CloudFrontDomain",
+										OutputValue: "cdn.example.org",
+									},
+								],
 					},
 				],
 			};
@@ -81,7 +103,18 @@ class Client {
 		if (name === "ChangeResourceRecordSetsCommand")
 			assert.equal(command.input.ChangeBatch.Changes[0].Action, "CREATE");
 		if (name === "ListObjectsV2Command")
-			return { Contents: [{ Key: "old.html" }, { Key: "manual.html" }] };
+			return {
+				Contents: [
+					{ Key: "old.html" },
+					{ Key: "manual.html" },
+					...(collision ? [{ Key: "index.html" }] : []),
+				],
+			};
+		if (name === "HeadObjectCommand") {
+			peakHeads = Math.max(peakHeads, ++headCount);
+			await Promise.resolve();
+			--headCount;
+		}
 		if (name === "HeadObjectCommand")
 			return {
 				Metadata:
@@ -104,6 +137,8 @@ const mocks = {
 			locked = true;
 			try {
 				return await fn({
+					update: () => ({ set: () => ({ where: () => {} }) }),
+					delete: () => ({ where: () => {} }),
 					select: () => ({
 						from: () => ({ where: () => ({ for: () => [site] }) }),
 					}),
@@ -141,6 +176,7 @@ const mocks = {
 	Upload: class {
 		constructor({ params }) {
 			this.body = params.Body;
+			uploaded.push(params.Key);
 		}
 		async done() {
 			peak = Math.max(peak, ++inFlight);
@@ -284,16 +320,21 @@ test("failed replacements never trigger stale deletion", async () => {
 	} finally {
 		failUpload = false;
 	}
-	assert.deepEqual(calls, ["ListObjectsV2Command", "upload"]);
+	assert.deepEqual(calls, [
+		"ListObjectsV2Command",
+		"HeadObjectCommand",
+		"HeadObjectCommand",
+		"upload",
+	]);
 });
 test("successful replacement precedes stale deletion", async () => {
 	calls.length = 0;
 	await sync();
 	assert.deepEqual(calls, [
 		"ListObjectsV2Command",
+		"HeadObjectCommand",
+		"HeadObjectCommand",
 		"upload",
-		"HeadObjectCommand",
-		"HeadObjectCommand",
 		"DeleteObjectsCommand",
 	]);
 });
@@ -597,6 +638,10 @@ test("framework detection takes precedence over generic tooling", async () => {
 	}
 });
 test("dependency installation is offline and build excludes repository metadata", () => {
+	for (const pattern of [".git", ".gitignore", "README*", "LICENSE*"])
+		assert.ok(
+			build.staticRecipe("", ".").includes("--exclude=" + pattern + " "),
+		);
 	assert.match(
 		build.staticRecipe("npm run build", "dist"),
 		/RUN --network=none .*npm install --offline/,
@@ -609,4 +654,134 @@ test("dependency installation is offline and build excludes repository metadata"
 		build.staticRecipe("", "."),
 		/--exclude=.gitignore .*--exclude=README/,
 	);
+});
+test("foreign collisions stop every upload, assets finish before the entry point", async () => {
+	uploaded.length = 0;
+	collision = true;
+	try {
+		await assert.rejects(sync(), /unowned/);
+	} finally {
+		collision = false;
+	}
+	assert.deepEqual(uploaded, []);
+	failUpload = true;
+	try {
+		await assert.rejects(sync(), /upload failed/);
+	} finally {
+		failUpload = false;
+	}
+	assert.ok(!uploaded.includes("index.html"));
+	await sync();
+	assert.equal(uploaded.at(-1), "index.html");
+	assert.ok(peakHeads > 1 && peakHeads <= 8);
+});
+test("reserved stack names require verified absence before removal", async () => {
+	const original = { ...site };
+	try {
+		Object.assign(site, {
+			cfStackId: null,
+			cloudfrontDistributionId: null,
+			route53HostedZoneId: null,
+			status: "error",
+		});
+		await assert.rejects(service.removeAwsDeployment(site.awsDeploymentId));
+		missingStack = true;
+		assert.equal(
+			(await service.removeAwsDeployment(site.awsDeploymentId)).awsDeploymentId,
+			site.awsDeploymentId,
+		);
+	} finally {
+		missingStack = false;
+		Object.assign(site, original);
+	}
+});
+test("reconfiguration preserves account, region and DNS identity", async () => {
+	const original = { ...site };
+	try {
+		Object.assign(site, {
+			awsRegion: "us-west-2",
+			subdomain: "a.example.org",
+			parentDomain: null,
+		});
+		const settings = {
+			awsRegion: site.awsRegion,
+			subdomain: site.subdomain,
+			parentDomain: null,
+			awsAccessKeyId: "new",
+			awsSecretAccessKey: "new",
+		};
+		for (const changes of [
+			{ awsRegion: "us-east-1" },
+			{ subdomain: null },
+			{ subdomain: "b.example.org" },
+		]) {
+			await assert.rejects(
+				service.updateAwsDeployment(site.awsDeploymentId, {
+					...settings,
+					...changes,
+				}),
+				/Clean up/,
+			);
+		}
+		missingStack = true;
+		await assert.rejects(
+			service.updateAwsDeployment(site.awsDeploymentId, { ...settings }),
+			/does not exist/,
+		);
+		missingStack = false;
+		await service.updateAwsDeployment(site.awsDeploymentId, { ...settings });
+	} finally {
+		missingStack = false;
+		Object.assign(site, original);
+	}
+});
+test("incomplete CloudFormation outputs cannot activate a site", async () => {
+	stackStatus = "CREATE_COMPLETE";
+	missingOutputs = true;
+	try {
+		await assert.rejects(
+			service.provisionAWSInfrastructure(
+				site.awsDeploymentId,
+				"site",
+				() => {},
+			),
+		);
+		assert.equal(site.status, "error");
+	} finally {
+		missingOutputs = false;
+		stackStatus = undefined;
+	}
+});
+test("scanner reads only listed regular Angular configs and never publishes generic server output", async () => {
+	let pkg = { dependencies: { "@angular/core": "19" } };
+	const reads = [];
+	const remote = {
+		readdir: (_, cb) =>
+			cb(null, [
+				{
+					filename: "package.json",
+					attrs: { isFile: () => true, isDirectory: () => false },
+				},
+				{
+					filename: "angular.json",
+					attrs: { isFile: () => false, isDirectory: () => false },
+				},
+			]),
+		readFile: (file, cb) => {
+			reads.push(file);
+			cb(null, Buffer.from(JSON.stringify(pkg)));
+		},
+	};
+	await scanRepository("/repo", remote);
+	assert.deepEqual(reads, ["/repo/package.json"]);
+	for (const build of [
+		"tsc",
+		"tsc --outDir ../private",
+		"builder --dest /etc",
+	]) {
+		pkg = { scripts: { build }, dependencies: { "@nestjs/core": "10" } };
+		const result = await scanRepository("/repo", remote);
+		assert.equal(result.recommendedDeploymentTarget, "server");
+		assert.equal(result.recommendedPublishDirectory, null);
+	}
 });

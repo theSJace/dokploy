@@ -98,16 +98,6 @@ async function readJsonFile(
 	}
 }
 
-function hasFile(
-	entries: { name: string }[],
-	...names: string[]
-): string | null {
-	for (const name of names) {
-		if (entries.some((e) => e.name === name)) return name;
-	}
-	return null;
-}
-
 // ---------------------------------------------------------------------------
 // Main scanner
 // ---------------------------------------------------------------------------
@@ -301,15 +291,13 @@ export const scanRepository = async (
 	}
 
 	signals.push("Found package.json");
-	const pkg = fileNames.includes("package.json")
-		? await readJsonFile(path.join(repoPath, "package.json"), remote)
-		: null;
+	const pkg = await readJsonFile(path.join(repoPath, "package.json"), remote);
 	const deps: Record<string, string> = {
 		...(pkg?.dependencies || {}),
 		...(pkg?.devDependencies || {}),
 	};
 	const scripts: Record<string, string> = pkg?.scripts || {};
-	const hasBuildScript = "build" in scripts;
+	const hasBuildScript = typeof scripts.build === "string";
 
 	// -------------------------------------------------------------------------
 	// Framework-specific detection
@@ -471,10 +459,9 @@ export const scanRepository = async (
 	// Angular
 	if (deps["@angular/core"]) {
 		signals.push("Found Angular");
-		const workspace = await readJsonFile(
-			path.join(repoPath, "angular.json"),
-			remote,
-		);
+		const workspace = entries.some((e) => !e.isDir && e.name === "angular.json")
+			? await readJsonFile(path.join(repoPath, "angular.json"), remote)
+			: null;
 		const projects = workspace?.projects ?? {};
 		const names = Object.keys(projects);
 		const project =
@@ -552,22 +539,13 @@ export const scanRepository = async (
 	// -------------------------------------------------------------------------
 	if (hasBuildScript) {
 		signals.push("Found generic package.json with build script");
-		// Heuristic: if it outputs to dist/build/out it might be static
-		const outDirHint = scripts.build?.match(
-			/(?:--outDir|--out-dir|--output|--dest)\s+(\S+)/,
-		)?.[1];
-		const likelyStatic = !!(
-			deps["express"] === undefined &&
-			!deps["fastify"] &&
-			!deps["koa"] &&
-			!deps["hapi"]
-		);
+		// A build script alone does not establish that the output is a static site.
 		return {
 			detectedType: "node_app",
 			recommendedBuildType: "nixpacks",
-			recommendedDeploymentTarget: likelyStatic ? "aws_static" : "server",
+			recommendedDeploymentTarget: "server",
 			recommendedBuildCommand: "npm run build",
-			recommendedPublishDirectory: outDirHint || "dist",
+			recommendedPublishDirectory: null,
 			confidence: "low",
 			signals,
 		};

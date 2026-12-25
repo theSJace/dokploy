@@ -174,7 +174,55 @@ export const updateAwsDeployment = async (
 	if (changesKeys) {
 		if (!data.awsAccessKeyId || !data.awsSecretAccessKey)
 			throw new Error("Both AWS credentials are required");
-		const { applicationId } = await findAwsDeploymentById(awsDeploymentId);
+		const current = await findAwsDeploymentById(awsDeploymentId);
+		const { applicationId } = current;
+		expected ??= current.updatedAt;
+		if (
+			current.cfStackName ||
+			current.cfStackId ||
+			current.route53HostedZoneId ||
+			current.cloudfrontDistributionId
+		) {
+			if (
+				data.awsRegion !== current.awsRegion ||
+				data.subdomain !== current.subdomain ||
+				data.parentDomain !== current.parentDomain ||
+				(data.s3BucketName &&
+					current.s3BucketName &&
+					data.s3BucketName !== current.s3BucketName)
+			)
+				throw new Error(
+					"Clean up the existing AWS resources before changing region, DNS or bucket",
+				);
+			data.s3BucketName ??= current.s3BucketName;
+			if (current.cfStackId) {
+				const client = new CloudFormationClient({
+					region: current.awsRegion,
+					credentials: {
+						accessKeyId: data.awsAccessKeyId,
+						secretAccessKey: data.awsSecretAccessKey,
+					},
+				});
+				const { Stacks } = await client.send(
+					new DescribeStacksCommand({ StackName: current.cfStackId }),
+				);
+				if (
+					Stacks?.[0]?.StackId !== current.cfStackId ||
+					!Stacks[0].Tags?.some(
+						(t) =>
+							t.Key === "DokployDeployment" &&
+							t.Value === current.awsDeploymentId,
+					)
+				)
+					throw new Error(
+						"New credentials must access the original deployment stack",
+					);
+			} else if (data.awsAccessKeyId !== credentials(current).accessKeyId) {
+				throw new Error(
+					"Verify the reserved stack before switching AWS credentials",
+				);
+			}
+		}
 		Object.assign(
 			data,
 			sealAwsCredentials({
@@ -224,7 +272,6 @@ export const removeAwsDeployment = async (awsDeploymentId: string) => {
 		if (
 			!config ||
 			config.status === "provisioning" ||
-			config.cfStackName ||
 			config.cfStackId ||
 			config.cloudfrontDistributionId ||
 			config.route53HostedZoneId
@@ -234,6 +281,17 @@ export const removeAwsDeployment = async (awsDeploymentId: string) => {
 				message:
 					"Keep provisioned AWS settings for reuse. Switch to server deployments to stop publishing. Manage stack and DNS cleanup separately.",
 			});
+		if (config.cfStackName) {
+			// A name is reserved before CreateStack. Only an explicit absence is safe.
+			try {
+				await makeCFn(config).send(
+					new DescribeStacksCommand({ StackName: config.cfStackName }),
+				);
+				throw new Error("A stack still exists for this deployment");
+			} catch (error) {
+				if (!stackMissing(error)) throw error;
+			}
+		}
 		await tx
 			.update(applications)
 			.set({ deploymentTarget: "server" })
@@ -331,6 +389,14 @@ async function waitForStack(
 	throw new Error("CloudFormation operation timed out");
 }
 
+function stackMissing(error: unknown) {
+	return (
+		error instanceof Error &&
+		error.name === "ValidationError" &&
+		error.message.includes("does not exist")
+	);
+}
+
 /**
  * Create or update a CloudFormation stack from a synthesized CDK template.
  * Waits for the operation to complete and returns the stack outputs.
@@ -351,15 +417,10 @@ async function deployCloudFormationStack(
 		);
 		stack = Stacks?.[0];
 	} catch (error) {
-		if (
-			!(
-				error instanceof Error &&
-				error.name === "ValidationError" &&
-				error.message.includes("does not exist")
-			)
-		)
-			throw error;
+		if (!stackMissing(error)) throw error;
 	}
+	if (!stack && config.cfStackId)
+		throw new Error("Original stack is unavailable");
 
 	const tags = [{ Key: "DokployDeployment", Value: config.awsDeploymentId }];
 	if (
@@ -607,9 +668,6 @@ export const provisionAWSInfrastructure = async (
 		// S3 bucket name: globally unique, same derivation
 		const bucketName = config.s3BucketName ?? `dokploy-${safeApp}-${shortId}`;
 
-		// Remember the stack for recovery. Persist the generated bucket only after success.
-		await save({ cfStackName: stackName });
-
 		// Resolve effective subdomain (explicit > auto-generated > none)
 		let effectiveSubdomain = config.subdomain ?? null;
 		if (!effectiveSubdomain && config.parentDomain) {
@@ -629,6 +687,9 @@ export const provisionAWSInfrastructure = async (
 			certificateArn: config.certificateArn ?? undefined,
 		});
 		await logFn("[AWS] Synthesis complete");
+		// Reserve only after local validation, before the first AWS mutation.
+		credentials(config);
+		await save({ cfStackName: stackName });
 
 		// ── Step 2: Deploy via CloudFormation ─────────────────────────────────
 		await logFn("[AWS] Deploying CloudFormation stack (S3 + CloudFront)…");
@@ -646,21 +707,22 @@ export const provisionAWSInfrastructure = async (
 				.map((o) => [o.OutputKey!, o.OutputValue!]),
 		);
 
+		const cloudfrontDomain = out.CloudFrontDomain;
+		if (
+			out.BucketName !== bucketName ||
+			!out.DistributionId?.trim() ||
+			!cloudfrontDomain?.trim()
+		)
+			throw new Error("Missing or inconsistent stack outputs");
 		await save({
-			s3BucketName: out["BucketName"] ?? bucketName,
-			cloudfrontDistributionId: out["DistributionId"] ?? null,
-			cloudfrontDomainName: out["CloudFrontDomain"] ?? null,
+			s3BucketName: bucketName,
+			cloudfrontDistributionId: out.DistributionId,
+			cloudfrontDomainName: cloudfrontDomain,
 		});
-
-		const cloudfrontDomain = out["CloudFrontDomain"] ?? null;
-		await logFn(
-			`[AWS] Stack deployed — CloudFront: ${cloudfrontDomain ?? "(pending)"}`,
-		);
+		await logFn(`[AWS] Stack deployed — CloudFront: ${cloudfrontDomain}`);
 
 		// ── Step 4: Route 53 (direct SDK, needs runtime zone discovery) ───────
-		if (effectiveSubdomain && !cloudfrontDomain)
-			throw new Error("Missing CloudFront output");
-		if (effectiveSubdomain && cloudfrontDomain) {
+		if (effectiveSubdomain) {
 			await logFn(`[AWS] Creating Route 53 record for ${effectiveSubdomain}…`);
 			const { hostedZoneId } = await provisionRoute53Subdomain(
 				config,
@@ -716,6 +778,8 @@ async function collectFiles(dir: string): Promise<string[]> {
 	const entries = await readdir(dir, { withFileTypes: true });
 	const results: string[] = [];
 	for (const entry of entries) {
+		if (entry.name.includes("\\"))
+			throw new Error("Invalid static output path");
 		const full = path.join(dir, entry.name);
 		if (
 			(entry.name.startsWith(".") &&
@@ -734,6 +798,14 @@ async function collectFiles(dir: string): Promise<string[]> {
 		}
 	}
 	return results;
+}
+
+async function inBatches(keys: string[], run: (key: string) => Promise<void>) {
+	for (let i = 0; i < keys.length; i += 8) {
+		const results = await Promise.allSettled(keys.slice(i, i + 8).map(run));
+		for (const result of results)
+			if (result.status === "rejected") throw result.reason;
+	}
 }
 
 /** Upload replacements before pruning obsolete assets. */
@@ -798,43 +870,43 @@ export const syncStaticFilesWithS3 = async (
 		continuationToken = res.NextContinuationToken;
 	} while (continuationToken);
 
-	// ── Step 3: Upload all local files ────────────────────────────────────
-	await logFn(
-		`[AWS] Uploading ${localFiles.length} files to s3://${bucketName}…`,
-	);
-	for (let i = 0; i < localFiles.length; i += 8) {
-		const uploads = await Promise.allSettled(
-			localFiles.slice(i, i + 8).map(async (filePath) => {
-				const key = path.relative(localDir, filePath).replace(/\\/g, "/");
-				const contentType = mime.lookup(filePath) || "application/octet-stream";
-
-				const upload = new Upload({
-					client: s3,
-					params: {
-						Bucket: bucketName,
-						Key: key,
-						Body: createReadStream(filePath),
-						ContentType: contentType,
-						Metadata: { dokploy: config.awsDeploymentId },
-					},
-				});
-				await upload.done();
-			}),
-		);
-
-		for (const result of uploads)
-			if (result.status === "rejected") throw result.reason;
-	}
-	// ── Step 4: Delete stale keys (in S3 but not in local build) ──────────
+	// Check ownership before the first write, including keys we will replace.
 	const staleKeys: string[] = [];
-	for (const key of existingKeys) {
-		if (localKeys.has(key)) continue;
+	const versions = new Map<string, string>();
+	await inBatches([...existingKeys], async (key) => {
 		const object = await s3.send(
 			new HeadObjectCommand({ Bucket: bucketName, Key: key }),
 		);
-		if (object.Metadata?.dokploy === config.awsDeploymentId)
+		if (localKeys.has(key)) {
+			if (object.Metadata?.dokploy !== config.awsDeploymentId || !object.ETag)
+				throw new Error("Refusing to replace an unowned S3 object");
+			versions.set(key, object.ETag);
+		} else if (object.Metadata?.dokploy === config.awsDeploymentId)
 			staleKeys.push(key);
-	}
+	});
+	await logFn(
+		`[AWS] Uploading ${localFiles.length} files to s3://${bucketName}…`,
+	);
+	const publish = async (key: string) => {
+		const filePath = path.join(localDir, key);
+		const version = versions.get(key);
+		await new Upload({
+			client: s3,
+			params: {
+				Bucket: bucketName,
+				Key: key,
+				Body: createReadStream(filePath),
+				ContentType: mime.lookup(filePath) || "application/octet-stream",
+				Metadata: { dokploy: config.awsDeploymentId },
+				...(version ? { IfMatch: version } : { IfNoneMatch: "*" }),
+			},
+		}).done();
+	};
+	await inBatches(
+		[...localKeys].filter((k) => k !== "index.html"),
+		publish,
+	);
+	await publish("index.html");
 	if (staleKeys.length > 0) {
 		await logFn(
 			`[AWS] Removing ${staleKeys.length} stale file(s) from s3://${bucketName}…`,
@@ -867,7 +939,8 @@ export const invalidateCloudFrontCache = async (
 	config: AwsDeployment,
 	logFn: (msg: string) => void | Promise<void> = console.log,
 ): Promise<void> => {
-	if (!config.cloudfrontDistributionId) return;
+	if (!config.cloudfrontDistributionId)
+		throw new Error("Missing distribution ID");
 
 	const cf = makeCF(config);
 	await cf.send(
@@ -899,7 +972,12 @@ export const deployStaticToAWS = async (
 	logFn: (msg: string) => void | Promise<void> = console.log,
 ): Promise<void> => {
 	let config = snapshot;
-	if (config.status !== "active" || !config.s3BucketName) {
+	if (
+		config.status !== "active" ||
+		!config.s3BucketName ||
+		!config.cloudfrontDistributionId ||
+		!config.cloudfrontDomainName
+	) {
 		config = await provisionAWSInfrastructure(
 			config.awsDeploymentId,
 			appName,
