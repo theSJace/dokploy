@@ -46,6 +46,10 @@ class Client {
 	async send(command) {
 		const name = command.constructor.name;
 		calls.push(name);
+		if (name === "ChangeResourceRecordSetsCommand" && failures.has(name)) {
+			assert.equal(site.route53HostedZoneId, command.input.HostedZoneId);
+			conflict = true; // AWS applied the record, but its reply never reached the client.
+		}
 		if (failures.has(name)) throw failures.get(name);
 		if (name === "CreateInvalidationCommand")
 			return { Invalidation: { Id: "invalidation-1" } };
@@ -160,7 +164,12 @@ const mocks = {
 		query: { awsDeployments: { findFirst: find } },
 		update: () => ({
 			set: (data) => ({
-				where: () => ({ returning: () => [Object.assign(site, data)] }),
+				where: () => ({
+					returning: () =>
+						data.route53HostedZoneId && failures.has("reserveZone")
+							? []
+							: [Object.assign(site, data)],
+				}),
 			}),
 		}),
 	},
@@ -957,6 +966,51 @@ test("failed initial authentication leaves credentials replaceable and settings 
 	} finally {
 		Object.assign(site, original);
 		missingStack = false;
+		failures.clear();
+	}
+});
+
+test("persist the selected DNS zone before CREATE and verify it after a lost reply", async () => {
+	const original = { ...site };
+	try {
+		Object.assign(site, {
+			subdomain: "site.example.org",
+			route53HostedZoneId: null,
+			cfStackId: "unique-id",
+			status: "pending",
+		});
+		stackStatus = "CREATE_COMPLETE";
+		const provision = () =>
+			service.provisionAWSInfrastructure(
+				site.awsDeploymentId,
+				"example",
+				() => {},
+			);
+		failures.set("reserveZone", Error("lease lost"));
+		calls.length = 0;
+		await assert.rejects(provision());
+		assert.ok(!calls.includes("ChangeResourceRecordSetsCommand"));
+		failures.clear();
+		failures.set("ChangeResourceRecordSetsCommand", Error("lost DNS response"));
+		await assert.rejects(provision(), /lost DNS response/);
+		assert.equal(site.status, "error");
+		assert.equal(site.route53HostedZoneId, "zone");
+		missingStack = true;
+		failures.set(
+			"GetDistributionCommand",
+			Object.assign(Error(), { name: "NoSuchDistribution" }),
+		);
+		await assert.rejects(
+			service.removeAwsDeployment(site.awsDeploymentId),
+			/record still exists/,
+		);
+		conflict = false;
+		await service.removeAwsDeployment(site.awsDeploymentId);
+	} finally {
+		Object.assign(site, original);
+		missingStack = false;
+		stackStatus = undefined;
+		conflict = false;
 		failures.clear();
 	}
 });

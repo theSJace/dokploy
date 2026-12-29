@@ -630,6 +630,10 @@ export const provisionRoute53Subdomain = async (
 		});
 	}
 
+	// Never overwrite a zone reservation on retry. An earlier CREATE may
+	// have succeeded even if its response did not reach this worker.
+	if (config.route53HostedZoneId && config.route53HostedZoneId !== hostedZoneId)
+		throw new Error("The original Route 53 hosted zone no longer matches");
 	const records = await r53.send(
 		new ListResourceRecordSetsCommand({
 			HostedZoneId: hostedZoneId,
@@ -639,19 +643,25 @@ export const provisionRoute53Subdomain = async (
 		}),
 	);
 	const existing = records.ResourceRecordSets?.[0];
-	if (
+	const occupied =
 		existing?.Name &&
 		normalize(existing.Name) === host &&
-		existing.Type === "A"
-	) {
-		if (
-			!existing.SetIdentifier &&
-			normalize(existing.AliasTarget?.DNSName ?? "") ===
-				normalize(cloudfrontDomainName)
-		)
-			return { hostedZoneId };
+		existing.Type === "A";
+	if (
+		occupied &&
+		(existing.SetIdentifier ||
+			normalize(existing.AliasTarget?.DNSName ?? "") !==
+				normalize(cloudfrontDomainName))
+	)
 		throw new Error("DNS name already belongs to another target");
-	}
+	// Persist under the provisioning lease before mutating Route 53. A lost
+	// response must not let cleanup skip this record.
+	await updateAwsDeployment(
+		config.awsDeploymentId,
+		{ route53HostedZoneId: hostedZoneId },
+		config.updatedAt,
+	);
+	if (occupied) return { hostedZoneId };
 	await r53.send(
 		new ChangeResourceRecordSetsCommand({
 			HostedZoneId: hostedZoneId,
@@ -783,14 +793,11 @@ export const provisionAWSInfrastructure = async (
 		// ── Step 4: Route 53 (direct SDK, needs runtime zone discovery) ───────
 		if (effectiveSubdomain) {
 			await logFn(`[AWS] Creating Route 53 record for ${effectiveSubdomain}…`);
-			const { hostedZoneId } = await provisionRoute53Subdomain(
+			await provisionRoute53Subdomain(
 				config,
 				effectiveSubdomain,
 				cloudfrontDomain,
 			);
-			await save({
-				route53HostedZoneId: hostedZoneId,
-			});
 			await logFn(
 				`[AWS] ${effectiveSubdomain} → ${cloudfrontDomain} (DNS active in ~60s)`,
 			);
