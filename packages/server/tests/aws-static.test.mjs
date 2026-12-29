@@ -18,12 +18,14 @@ import test from "node:test";
 const calls = [];
 let stackOwner = "site-abc123";
 let stackStatus;
+const failures = new Map();
+const uploadConditions = new Map();
 let missingStack = false;
 let missingOutputs = false;
 let collision = false;
 const uploaded = [];
-let headCount = 0,
-	peakHeads = 0;
+let headCount = 0;
+let peakHeads = 0;
 let conflict = false;
 let templates;
 let inFlight = 0;
@@ -44,6 +46,9 @@ class Client {
 	async send(command) {
 		const name = command.constructor.name;
 		calls.push(name);
+		if (failures.has(name)) throw failures.get(name);
+		if (name === "CreateInvalidationCommand")
+			return { Invalidation: { Id: "invalidation-1" } };
 		if (name === "DescribeStacksCommand" && missingStack)
 			throw Object.assign(Error("Stack does not exist"), {
 				name: "ValidationError",
@@ -117,13 +122,18 @@ class Client {
 		}
 		if (name === "HeadObjectCommand")
 			return {
+				ETag: '"original"',
 				Metadata:
 					command.input.Key === "old.html"
 						? { dokploy: site.awsDeploymentId }
 						: {},
 			};
-		if (name === "DeleteObjectsCommand")
-			assert.deepEqual(command.input.Delete.Objects, [{ Key: "old.html" }]);
+		if (name === "DeleteObjectCommand")
+			assert.deepEqual(command.input, {
+				Bucket: site.s3BucketName,
+				Key: "old.html",
+				IfMatch: '"original"',
+			});
 		return {};
 	}
 }
@@ -172,10 +182,20 @@ const mocks = {
 	S3Client: Client,
 	Route53Client: Client,
 	CloudFrontClient: Client,
+	waitUntilInvalidationCompleted: async (_, input) => {
+		calls.push("waitInvalidation");
+		assert.deepEqual(input, {
+			DistributionId: site.cloudfrontDistributionId,
+			Id: "invalidation-1",
+		});
+		if (failures.has("waitInvalidation"))
+			throw failures.get("waitInvalidation");
+	},
 	waitUntilStackDeleteComplete: async () => calls.push("wait"),
 	Upload: class {
 		constructor({ params }) {
 			this.body = params.Body;
+			uploadConditions.set(params.Key, params.IfNoneMatch);
 			uploaded.push(params.Key);
 		}
 		async done() {
@@ -225,6 +245,8 @@ const commands = [
 	"ListHostedZones",
 	"ListResourceRecordSets",
 	"DeleteObjects",
+	"DeleteObject",
+	"GetDistribution",
 	"ListObjectsV2",
 	"HeadObject",
 ];
@@ -327,15 +349,22 @@ test("failed replacements never trigger stale deletion", async () => {
 		"upload",
 	]);
 });
-test("successful replacement precedes stale deletion", async () => {
+test("successful replacement defers conditional deletion", async () => {
 	calls.length = 0;
-	await sync();
+	const prune = await sync();
+	assert.ok(
+		!calls.some(
+			(name) =>
+				name === "DeleteObjectCommand" || name === "DeleteObjectsCommand",
+		),
+	);
+	await prune();
 	assert.deepEqual(calls, [
 		"ListObjectsV2Command",
 		"HeadObjectCommand",
 		"HeadObjectCommand",
 		"upload",
-		"DeleteObjectsCommand",
+		"DeleteObjectCommand",
 	]);
 });
 test("an errored deployment retries the failed initial stack before S3", async () => {
@@ -356,6 +385,63 @@ test("an errored deployment retries the failed initial stack before S3", async (
 		"ListObjectsV2Command",
 	]);
 	assert.equal(site.status, "active");
+});
+test("HEAD races preserve create-only writes and access failures still abort", async () => {
+	collision = true;
+	try {
+		for (const err of [
+			Object.assign(Error("gone"), { name: "NotFound" }),
+			Object.assign(Error("gone"), { $metadata: { httpStatusCode: 404 } }),
+		]) {
+			failures.set("HeadObjectCommand", err);
+			calls.length = 0;
+			uploadConditions.clear();
+			const prune = await sync();
+			await prune();
+			assert.equal(uploadConditions.get("index.html"), "*");
+			assert.ok(
+				!calls.some(
+					(name) =>
+						name === "DeleteObjectCommand" || name === "DeleteObjectsCommand",
+				),
+			);
+		}
+		failures.set("HeadObjectCommand", Error("denied"));
+		calls.length = 0;
+		await assert.rejects(sync(), /denied/);
+		assert.ok(!calls.includes("upload"));
+	} finally {
+		collision = false;
+		failures.clear();
+	}
+});
+test("stale assets survive invalidation failure, timeout and concurrent replacement", async () => {
+	const deploy = () =>
+		service.deployStaticToAWS({ ...site }, "example", dir, () => {});
+	try {
+		for (const stage of ["CreateInvalidationCommand", "waitInvalidation"]) {
+			failures.set(stage, Error("invalidation failed"));
+			calls.length = 0;
+			await assert.rejects(deploy(), /invalidation failed/);
+			assert.ok(
+				!calls.some(
+					(name) =>
+						name === "DeleteObjectCommand" || name === "DeleteObjectsCommand",
+				),
+			);
+			failures.clear();
+		}
+		calls.length = 0;
+		failures.set("DeleteObjectCommand", Error("PreconditionFailed"));
+		await assert.rejects(deploy(), /PreconditionFailed/);
+		assert.deepEqual(calls.slice(-3), [
+			"CreateInvalidationCommand",
+			"waitInvalidation",
+			"DeleteObjectCommand",
+		]);
+	} finally {
+		failures.clear();
+	}
 });
 test("build tools follow the requested site and isolate build scripts", () => {
 	assert.ok(build);
@@ -783,5 +869,94 @@ test("scanner reads only listed regular Angular configs and never publishes gene
 		const result = await scanRepository("/repo", remote);
 		assert.equal(result.recommendedDeploymentTarget, "server");
 		assert.equal(result.recommendedPublishDirectory, null);
+	}
+});
+
+test("manual cleanup permits removal only after stack, distribution and DNS checks", async () => {
+	const original = { ...site };
+	try {
+		Object.assign(site, {
+			status: "active",
+			cfStackId: "unique-id",
+			cloudfrontDistributionId: "cdn",
+			route53HostedZoneId: "zone",
+			subdomain: "SITE.example.org",
+		});
+		const remove = () => service.removeAwsDeployment(site.awsDeploymentId);
+		await assert.rejects(remove(), /stack still exists/);
+		stackStatus = "DELETE_COMPLETE";
+		await assert.rejects(remove(), /distribution still exists/);
+		failures.set("GetDistributionCommand", Error("access denied"));
+		await assert.rejects(remove(), /access denied/);
+		failures.set(
+			"GetDistributionCommand",
+			Object.assign(Error(), { name: "NoSuchDistribution" }),
+		);
+		conflict = true;
+		await assert.rejects(remove(), /record still exists/);
+		conflict = false;
+		await remove();
+		missingStack = true;
+		failures.set("ListResourceRecordSetsCommand", Error("denied"));
+		await assert.rejects(remove(), /denied/);
+		failures.set(
+			"ListResourceRecordSetsCommand",
+			Object.assign(Error(), { name: "NoSuchHostedZone" }),
+		);
+		await remove();
+	} finally {
+		Object.assign(site, original);
+		stackStatus = undefined;
+		conflict = false;
+		missingStack = false;
+		failures.clear();
+	}
+});
+test("failed initial authentication leaves credentials replaceable and settings removable", async () => {
+	const original = { ...site };
+	try {
+		Object.assign(site, {
+			status: "pending",
+			cfStackName: null,
+			cfStackId: null,
+			route53HostedZoneId: null,
+			cloudfrontDistributionId: null,
+		});
+		failures.set("DescribeStacksCommand", Error("InvalidClientTokenId"));
+		await assert.rejects(
+			service.provisionAWSInfrastructure(
+				site.awsDeploymentId,
+				"example",
+				() => {},
+			),
+			/InvalidClientTokenId/,
+		);
+		assert.equal(site.cfStackName, null);
+		await service.updateAwsDeployment(site.awsDeploymentId, {
+			awsAccessKeyId: "replacement",
+			awsSecretAccessKey: "replacement",
+		});
+		await service.removeAwsDeployment(site.awsDeploymentId);
+		failures.clear();
+		missingStack = true;
+		failures.set("CreateStackCommand", Error("lost response"));
+		await assert.rejects(
+			service.provisionAWSInfrastructure(
+				site.awsDeploymentId,
+				"example",
+				() => {},
+			),
+			/lost response/,
+		);
+		assert.match(site.cfStackName, /^dokploy-example-/);
+		missingStack = false;
+		await assert.rejects(
+			service.removeAwsDeployment(site.awsDeploymentId),
+			/stack still exists/,
+		);
+	} finally {
+		Object.assign(site, original);
+		missingStack = false;
+		failures.clear();
 	}
 });

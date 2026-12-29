@@ -6,7 +6,9 @@ An administrator can open AWS static hosting under General, scan a cloned reposi
 
 The build host needs BuildKit with Dockerfile frontend 1.19 and remote builds need SFTP. Use a dedicated output directory. For pre-built HTML only, leave the command empty and select a directory containing just public assets. Dependency installation and build commands run offline. Vendor dependencies or configure a trusted DOKPLOY_STATIC_NODE_IMAGE with a prefilled npm cache for UID 1000 (HOME=/tmp), or DOKPLOY_STATIC_RUBY_IMAGE with cached gems. The default images cannot fetch missing packages.
 
-Publish a root index.html. Pruning checks the dokploy object metadata on each stale key and leaves unmarked objects alone. Use a dedicated bucket because uploads replace matching keys. Only unused configurations can be removed. Reuse provisioned settings to preserve the stack identity and DNS association.
+Publish a root index.html and use a dedicated bucket. Grant CloudFront GetInvalidation so publishing can wait for all edge locations before removing old assets. An invalidation failure leaves stale assets for a later deployment. Only objects marked with this deployment's ID and still matching their observed ETag are eligible for deletion.
+
+An initial authentication failure leaves settings editable. If a stack creation request may have reached AWS, keep the original credentials until the reserved stack has been checked. To retire a provisioned configuration, manually remove its Route 53 A record and CloudFormation stack first. Allow the distribution to finish deleting. Removal checks the recorded stack, distribution (CloudFront GetDistribution) and DNS record, and leaves the retained S3 bucket and its data alone. Choose a free bucket name when provisioning a replacement.
 
 Run the offline suite from the repository root with Node 26 using
 `node --experimental-strip-types packages/server/tests/aws-static.test.mjs`.

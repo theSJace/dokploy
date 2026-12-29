@@ -7,7 +7,7 @@
  *
  * Infrastructure lifecycle:
  *   provision  → synthesize CDK stack → deploy CloudFormation → create Route 53 record
- *   deploy     → sync files to S3 (upload + delete stale) → invalidate CloudFront cache
+ *   deploy     → upload → invalidate CloudFront cache → prune stale files
  */
 
 import {
@@ -32,6 +32,8 @@ import {
 import {
 	CloudFrontClient,
 	CreateInvalidationCommand,
+	GetDistributionCommand,
+	waitUntilInvalidationCompleted,
 } from "@aws-sdk/client-cloudfront";
 import {
 	ChangeResourceRecordSetsCommand,
@@ -40,7 +42,7 @@ import {
 	Route53Client,
 } from "@aws-sdk/client-route-53";
 import {
-	DeleteObjectsCommand,
+	DeleteObjectCommand,
 	HeadObjectCommand,
 	ListObjectsV2Command,
 	S3Client,
@@ -169,6 +171,7 @@ export const updateAwsDeployment = async (
 	lease?: Date,
 	expected?: Date,
 ) => {
+	let expectedVersion = expected;
 	const changesKeys =
 		data.awsAccessKeyId !== undefined || data.awsSecretAccessKey !== undefined;
 	if (changesKeys) {
@@ -176,7 +179,7 @@ export const updateAwsDeployment = async (
 			throw new Error("Both AWS credentials are required");
 		const current = await findAwsDeploymentById(awsDeploymentId);
 		const { applicationId } = current;
-		expected ??= current.updatedAt;
+		expectedVersion ??= current.updatedAt;
 		if (
 			current.cfStackName ||
 			current.cfStackId ||
@@ -218,9 +221,11 @@ export const updateAwsDeployment = async (
 						"New credentials must access the original deployment stack",
 					);
 			} else if (data.awsAccessKeyId !== credentials(current).accessKeyId) {
-				throw new Error(
-					"Verify the reserved stack before switching AWS credentials",
-				);
+				if (current.cloudfrontDistributionId || current.route53HostedZoneId)
+					throw new Error(
+						"Verify existing resources before switching AWS credentials",
+					);
+				await verifyStackRemoved(current);
 			}
 		}
 		Object.assign(
@@ -239,7 +244,9 @@ export const updateAwsDeployment = async (
 		.where(
 			and(
 				eq(awsDeployments.awsDeploymentId, awsDeploymentId),
-				expected ? eq(awsDeployments.updatedAt, expected) : undefined,
+				expectedVersion
+					? eq(awsDeployments.updatedAt, expectedVersion)
+					: undefined,
 				lease
 					? and(
 							eq(awsDeployments.status, "provisioning"),
@@ -262,6 +269,68 @@ export const updateAwsDeployment = async (
 	return updated;
 };
 
+async function verifyStackRemoved(config: AwsDeployment) {
+	const target = config.cfStackId ?? config.cfStackName;
+	if (!target) return;
+	try {
+		const { Stacks } = await makeCFn(config).send(
+			new DescribeStacksCommand({ StackName: target }),
+		);
+		// AWS retains deleted stacks by ARN for 90 days.
+		const stack = Stacks?.[0];
+		if (
+			config.cfStackId &&
+			stack?.StackId === config.cfStackId &&
+			stack.StackStatus === "DELETE_COMPLETE"
+		)
+			return;
+		throw new Error("A stack still exists for this deployment");
+	} catch (error) {
+		if (!stackMissing(error)) throw error;
+	}
+}
+
+async function verifyResourcesRemoved(config: AwsDeployment) {
+	await verifyStackRemoved(config);
+	if (config.cloudfrontDistributionId) {
+		try {
+			await makeCF(config).send(
+				new GetDistributionCommand({ Id: config.cloudfrontDistributionId }),
+			);
+			throw new Error("CloudFront distribution still exists");
+		} catch (error) {
+			if (!(error instanceof Error && error.name === "NoSuchDistribution"))
+				throw error;
+		}
+	}
+	if (config.route53HostedZoneId) {
+		if (!config.subdomain)
+			throw new Error("Cannot verify the original DNS name");
+		const host = config.subdomain.toLowerCase().replace(/\.$/, "");
+		try {
+			const { ResourceRecordSets } = await makeR53(config).send(
+				new ListResourceRecordSetsCommand({
+					HostedZoneId: config.route53HostedZoneId,
+					StartRecordName: host,
+					StartRecordType: "A",
+					MaxItems: 1,
+				}),
+			);
+			if (!ResourceRecordSets) throw new Error("Cannot verify DNS cleanup");
+			const record = ResourceRecordSets[0];
+			if (
+				record?.Type === "A" &&
+				record.Name?.toLowerCase().replace(/\.$/, "") === host
+			)
+				throw new Error("Route 53 record still exists");
+		} catch (error) {
+			if (!(error instanceof Error && error.name === "NoSuchHostedZone"))
+				throw error;
+		}
+	}
+	// The stack intentionally retains the S3 bucket. Never delete its contents here.
+}
+
 export const removeAwsDeployment = async (awsDeploymentId: string) => {
 	return db.transaction(async (tx) => {
 		const [config] = await tx
@@ -269,29 +338,12 @@ export const removeAwsDeployment = async (awsDeploymentId: string) => {
 			.from(awsDeployments)
 			.where(eq(awsDeployments.awsDeploymentId, awsDeploymentId))
 			.for("update");
-		if (
-			!config ||
-			config.status === "provisioning" ||
-			config.cfStackId ||
-			config.cloudfrontDistributionId ||
-			config.route53HostedZoneId
-		)
+		if (!config || config.status === "provisioning")
 			throw new TRPCError({
 				code: "CONFLICT",
-				message:
-					"Keep provisioned AWS settings for reuse. Switch to server deployments to stop publishing. Manage stack and DNS cleanup separately.",
+				message: "Deployment busy or no longer available",
 			});
-		if (config.cfStackName) {
-			// A name is reserved before CreateStack. Only an explicit absence is safe.
-			try {
-				await makeCFn(config).send(
-					new DescribeStacksCommand({ StackName: config.cfStackName }),
-				);
-				throw new Error("A stack still exists for this deployment");
-			} catch (error) {
-				if (!stackMissing(error)) throw error;
-			}
-		}
+		await verifyResourcesRemoved(config);
 		await tx
 			.update(applications)
 			.set({ deploymentTarget: "server" })
@@ -416,6 +468,7 @@ async function deployCloudFormationStack(
 			new DescribeStacksCommand({ StackName: stackName }),
 		);
 		stack = Stacks?.[0];
+		if (!stack) throw new Error("Cannot verify stack identity");
 	} catch (error) {
 		if (!stackMissing(error)) throw error;
 	}
@@ -435,6 +488,15 @@ async function deployCloudFormationStack(
 			))
 	)
 		throw new Error("Existing stack does not belong to this deployment");
+	// Persist only after a successful ownership check or confirmed absence.
+	// A failed initial login must not reserve a name. Keep the reservation
+	// if CreateStack is sent but its response is lost.
+	if (!config.cfStackName)
+		await updateAwsDeployment(
+			config.awsDeploymentId,
+			{ cfStackName: stackName },
+			config.updatedAt,
+		);
 	let arn = stack?.StackId;
 	if (arn && !config.cfStackId)
 		await updateAwsDeployment(
@@ -687,9 +749,6 @@ export const provisionAWSInfrastructure = async (
 			certificateArn: config.certificateArn ?? undefined,
 		});
 		await logFn("[AWS] Synthesis complete");
-		// Reserve only after local validation, before the first AWS mutation.
-		credentials(config);
-		await save({ cfStackName: stackName });
 
 		// ── Step 2: Deploy via CloudFormation ─────────────────────────────────
 		await logFn("[AWS] Deploying CloudFormation stack (S3 + CloudFront)…");
@@ -808,12 +867,12 @@ async function inBatches(keys: string[], run: (key: string) => Promise<void>) {
 	}
 }
 
-/** Upload replacements before pruning obsolete assets. */
+/** Return deferred cleanup so cached HTML can still load the previous assets. */
 export const syncStaticFilesWithS3 = async (
 	config: AwsDeployment,
 	localDir: string,
 	logFn: (msg: string) => void | Promise<void> = console.log,
-): Promise<void> => {
+): Promise<() => Promise<void>> => {
 	const s3 = makeS3(config);
 	const bucketName = config.s3BucketName;
 	if (!bucketName) {
@@ -871,18 +930,34 @@ export const syncStaticFilesWithS3 = async (
 	} while (continuationToken);
 
 	// Check ownership before the first write, including keys we will replace.
-	const staleKeys: string[] = [];
+	const stale = new Map<string, string>();
 	const versions = new Map<string, string>();
 	await inBatches([...existingKeys], async (key) => {
-		const object = await s3.send(
-			new HeadObjectCommand({ Bucket: bucketName, Key: key }),
-		);
+		const object = await s3
+			.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+			.catch((error: unknown) => {
+				if (
+					error instanceof Error &&
+					(error.name === "NotFound" ||
+						error.name === "NoSuchKey" ||
+						("$metadata" in error &&
+							(error.$metadata as { httpStatusCode?: number } | undefined)
+								?.httpStatusCode === 404))
+				)
+					return undefined;
+				throw error;
+			});
+		// A concurrent deletion makes this a new key. IfNoneMatch still protects a recreation.
+		if (!object) return;
 		if (localKeys.has(key)) {
 			if (object.Metadata?.dokploy !== config.awsDeploymentId || !object.ETag)
 				throw new Error("Refusing to replace an unowned S3 object");
 			versions.set(key, object.ETag);
-		} else if (object.Metadata?.dokploy === config.awsDeploymentId)
-			staleKeys.push(key);
+		} else if (
+			object.Metadata?.dokploy === config.awsDeploymentId &&
+			object.ETag
+		)
+			stale.set(key, object.ETag);
 	});
 	await logFn(
 		`[AWS] Uploading ${localFiles.length} files to s3://${bucketName}…`,
@@ -907,31 +982,23 @@ export const syncStaticFilesWithS3 = async (
 		publish,
 	);
 	await publish("index.html");
-	if (staleKeys.length > 0) {
-		await logFn(
-			`[AWS] Removing ${staleKeys.length} stale file(s) from s3://${bucketName}…`,
-		);
-		// DeleteObjects accepts max 1000 keys per request
-		for (let i = 0; i < staleKeys.length; i += 1000) {
-			const batch = staleKeys.slice(i, i + 1000);
-			const deletion = await s3.send(
-				new DeleteObjectsCommand({
+	await logFn(
+		`[AWS] Sync complete — ${localFiles.length} uploaded, ${stale.size} pending cleanup`,
+	);
+	return async () => {
+		await inBatches([...stale.keys()], async (key) => {
+			const etag = stale.get(key);
+			if (!etag) return;
+			await s3.send(
+				new DeleteObjectCommand({
 					Bucket: bucketName,
-					Delete: {
-						Objects: batch.map((Key) => ({ Key })),
-						Quiet: true,
-					},
+					Key: key,
+					IfMatch: etag,
 				}),
 			);
-			if (deletion.Errors?.length)
-				throw new Error("S3 failed to remove stale files");
-		}
-		await logFn(`[AWS] Removed ${staleKeys.length} stale file(s)`);
-	}
-
-	await logFn(
-		`[AWS] Sync complete — ${localFiles.length} uploaded, ${staleKeys.length} removed`,
-	);
+		});
+		if (stale.size) await logFn(`[AWS] Removed ${stale.size} stale file(s)`);
+	};
 };
 
 /** Invalidate the CloudFront cache for all paths. */
@@ -943,7 +1010,7 @@ export const invalidateCloudFrontCache = async (
 		throw new Error("Missing distribution ID");
 
 	const cf = makeCF(config);
-	await cf.send(
+	const { Invalidation } = await cf.send(
 		new CreateInvalidationCommand({
 			DistributionId: config.cloudfrontDistributionId,
 			InvalidationBatch: {
@@ -951,6 +1018,11 @@ export const invalidateCloudFrontCache = async (
 				Paths: { Quantity: 1, Items: ["/*"] },
 			},
 		}),
+	);
+	if (!Invalidation?.Id) throw new Error("Missing CloudFront invalidation ID");
+	await waitUntilInvalidationCompleted(
+		{ client: cf, maxWaitTime: 900 },
+		{ DistributionId: config.cloudfrontDistributionId, Id: Invalidation.Id },
 	);
 	await logFn("[AWS] CloudFront cache invalidated");
 };
@@ -962,8 +1034,8 @@ export const invalidateCloudFrontCache = async (
 /**
  * Full deploy cycle for an AWS static site:
  *   1. Ensure infrastructure is provisioned (CDK → CloudFormation → Route 53)
- *   2. Sync static files: upload new/changed files, then remove stale objects
- *   3. Invalidate CloudFront cache
+ *   2. Upload new/changed files
+ *   3. Wait for CloudFront invalidation before pruning stale objects
  */
 export const deployStaticToAWS = async (
 	snapshot: AwsDeployment,
@@ -1001,8 +1073,9 @@ export const deployStaticToAWS = async (
 			throw new Error(
 				"AWS settings changed during build. Rebuild before publishing.",
 			);
-		await syncStaticFilesWithS3(locked, localPublishDir, logFn);
+		const prune = await syncStaticFilesWithS3(locked, localPublishDir, logFn);
 		await invalidateCloudFrontCache(locked, logFn);
+		await prune();
 	});
 
 	const liveUrl = config.subdomain
