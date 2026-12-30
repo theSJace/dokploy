@@ -743,8 +743,8 @@ test("publishing rejects stale settings and overlapping deployments", async () =
 	assert.ok(checked);
 });
 test("an older build cannot overwrite or prune a newer release after the lock is released", async () => {
-	const older = { ...site },
-		newer = { ...site };
+	const older = { ...site };
+	const newer = { ...site };
 	const previous = {
 		...currentBuild,
 		deploymentId: "older",
@@ -1306,4 +1306,89 @@ test("administrator diagnostics distinguish AWS failures without echoing secrets
 		failures.clear();
 		missingStack = false;
 	}
+});
+
+// The isolated worker runs the service tests without installing packages.
+// With workspace dependencies, exercise the actual CloudFormation output.
+let hasCdk = true;
+try {
+	import.meta.resolve("aws-cdk-lib");
+} catch (error) {
+	if (error.code !== "ERR_MODULE_NOT_FOUND") throw error;
+	hasCdk = false;
+}
+test("static site template", {
+	skip: hasCdk ? false : "requires the server's CDK dependencies",
+}, async (t) => {
+	const { synthesizeStaticSiteTemplate } = await import(
+		"../src/services/aws-cdk-stack.ts"
+	);
+	const template = JSON.parse(
+		synthesizeStaticSiteTemplate({
+			stackName: "dokploy-test-site",
+			bucketName: "dokploy-test-site",
+		}),
+	);
+	const resource = (type) =>
+		Object.entries(template.Resources).find(([, r]) => r.Type === type);
+	await t.test(
+		"direct deployment needs no CDK bootstrap parameter or rule",
+		() => {
+			assert.doesNotMatch(
+				JSON.stringify(template),
+				/BootstrapVersion|cdk-bootstrap|CheckBootstrapVersion/i,
+			);
+		},
+	);
+	await t.test(
+		"rollback releases a new bucket but normal removal and replacement retain site data",
+		() => {
+			const [, bucket] = resource("AWS::S3::Bucket");
+			assert.equal(bucket.DeletionPolicy, "RetainExceptOnCreate");
+			assert.equal(bucket.UpdateReplacePolicy, "Retain");
+		},
+	);
+	await t.test(
+		"directory URLs select generated pages before SPA fallback",
+		async () => {
+			const { runInNewContext } = await import("node:vm");
+			const [, dist] = resource("AWS::CloudFront::Distribution");
+			const config = dist.Properties.DistributionConfig;
+			const [id, fn] = resource("AWS::CloudFront::Function");
+			assert.deepEqual(config.DefaultCacheBehavior.FunctionAssociations, [
+				{
+					EventType: "viewer-request",
+					FunctionARN: { "Fn::GetAtt": [id, "FunctionARN"] },
+				},
+			]);
+			const handler = runInNewContext(`${fn.Properties.FunctionCode}\nhandler`);
+			const pages = new Map([
+				["/index.html", "home"],
+				["/about/index.html", "about"],
+				["/docs/v1.2/index.html", "docs"],
+				["/assets/app.js", "script"],
+				["/manifest", "manifest"],
+			]);
+			const fallback = config.CustomErrorResponses.find(
+				(r) => r.ErrorCode === 403,
+			);
+			for (const [uri, expected] of [
+				["/", "home"],
+				["/about/", "about"],
+				["/docs/v1.2/", "docs"],
+				["/assets/app.js", "script"],
+				["/manifest", "manifest"],
+				["/app/profile/", "home"],
+			]) {
+				const querystring = { p: { value: "2" } };
+				const request = await handler({ request: { uri, querystring } });
+				assert.deepEqual(request.querystring, querystring);
+				assert.equal(
+					pages.get(request.uri) ?? pages.get(fallback.ResponsePagePath),
+					expected,
+					uri,
+				);
+			}
+		},
+	);
 });

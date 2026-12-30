@@ -48,11 +48,22 @@ class StaticSiteStack extends cdk.Stack {
 		const bucket = new s3.Bucket(this, "SiteBucket", {
 			bucketName: props.bucketName,
 			blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
-			// Keep the bucket if the stack is deleted (preserve user data)
-			removalPolicy: cdk.RemovalPolicy.RETAIN,
+			// Release the empty bucket on initial rollback so a retry can reuse
+			// its name. Retain site data on later replacement or stack deletion.
+			removalPolicy: cdk.RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE,
 		});
 
 		// ── CloudFront Distribution ────────────────────────────────────────────
+		// The private S3 REST origin has no directory index resolution.
+		// Rewrite before cache lookup and leave exact object keys untouched.
+		const directoryIndex = new cloudfront.Function(this, "DirectoryIndex", {
+			runtime: cloudfront.FunctionRuntime.JS_2_0,
+			code: cloudfront.FunctionCode.fromInline(`function handler(event) {
+    var request = event.request;
+    if (request.uri.endsWith('/')) request.uri += 'index.html';
+    return request;
+}`),
+		});
 		const distribution = new cloudfront.Distribution(this, "SiteDistribution", {
 			...(props.domain && props.certificateArn
 				? {
@@ -67,6 +78,12 @@ class StaticSiteStack extends cdk.Stack {
 			defaultRootObject: "index.html",
 			defaultBehavior: {
 				origin: cfOrigins.S3BucketOrigin.withOriginAccessControl(bucket),
+				functionAssociations: [
+					{
+						eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
+						function: directoryIndex,
+					},
+				],
 				viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
 				cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
 				allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
@@ -132,6 +149,8 @@ export function synthesizeStaticSiteTemplate(params: {
 		new StaticSiteStack(app, params.stackName, {
 			// Environment-agnostic: region/account resolved by CloudFormation at
 			// deploy time via AWS::Region / AWS::AccountId pseudo-parameters.
+			// Direct CloudFormation deployment, with no file or container assets.
+			synthesizer: new cdk.BootstraplessSynthesizer(),
 			bucketName: params.bucketName,
 			domain: params.domain,
 			certificateArn: params.certificateArn,
