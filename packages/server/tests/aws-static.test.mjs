@@ -21,6 +21,7 @@ let stackStatus;
 const failures = new Map();
 const uploadConditions = new Map();
 let missingStack = false;
+let deletedStack;
 let missingOutputs = false;
 let collision = false;
 const uploaded = [];
@@ -53,6 +54,12 @@ class Client {
 		if (failures.has(name)) throw failures.get(name);
 		if (name === "CreateInvalidationCommand")
 			return { Invalidation: { Id: "invalidation-1" } };
+		if (
+			name === "DescribeStacksCommand" &&
+			deletedStack &&
+			command.input.StackName === "unique-id"
+		)
+			return { Stacks: [deletedStack] };
 		if (name === "DescribeStacksCommand" && missingStack)
 			throw Object.assign(Error("Stack does not exist"), {
 				name: "ValidationError",
@@ -65,7 +72,7 @@ class Client {
 							stackStatus ??
 							(rolledBack ? "ROLLBACK_COMPLETE" : "CREATE_COMPLETE"),
 						Tags: [{ Key: "DokployDeployment", Value: stackOwner }],
-						StackId: "unique-id",
+						StackId: deletedStack ? "replacement-id" : "unique-id",
 						StackName: site.cfStackName,
 						Outputs: missingOutputs
 							? []
@@ -90,6 +97,11 @@ class Client {
 				name: "ValidationError",
 			});
 		if (name === "CreateStackCommand") {
+			if (deletedStack) {
+				assert.equal(site.cfStackId, null);
+				missingStack = false;
+				return { StackId: "replacement-id" };
+			}
 			rolledBack = false;
 			return { StackId: "unique-id" };
 		}
@@ -200,7 +212,10 @@ const mocks = {
 		if (failures.has("waitInvalidation"))
 			throw failures.get("waitInvalidation");
 	},
-	waitUntilStackDeleteComplete: async () => calls.push("wait"),
+	waitUntilStackDeleteComplete: async () => {
+		calls.push("wait");
+		if (failures.has("wait")) throw failures.get("wait");
+	},
 	Upload: class {
 		constructor({ params }) {
 			this.body = params.Body;
@@ -1011,6 +1026,76 @@ test("persist the selected DNS zone before CREATE and verify it after a lost rep
 		missingStack = false;
 		stackStatus = undefined;
 		conflict = false;
+		failures.clear();
+	}
+});
+
+test("a timed-out rollback deletion resumes only after AWS confirms the saved stack was deleted", async () => {
+	const original = { ...site };
+	const provision = () =>
+		service.provisionAWSInfrastructure(
+			site.awsDeploymentId,
+			"example",
+			() => {},
+		);
+	try {
+		Object.assign(site, {
+			cfStackId: "unique-id",
+			cfStackName: "dokploy-example-abc123",
+			subdomain: null,
+			cloudfrontDistributionId: null,
+			cloudfrontDomainName: null,
+			route53HostedZoneId: null,
+		});
+		stackStatus = "ROLLBACK_COMPLETE";
+		failures.set("wait", Error("deletion timed out"));
+		calls.length = 0;
+		await assert.rejects(provision(), /deletion timed out/);
+		assert.deepEqual(calls, [
+			"DescribeStacksCommand",
+			"DeleteStackCommand",
+			"wait",
+		]);
+		assert.equal(site.cfStackId, "unique-id");
+		failures.clear();
+		missingStack = true;
+		stackStatus = "CREATE_COMPLETE";
+		const prior = {
+			StackId: "unique-id",
+			StackName: site.cfStackName,
+			StackStatus: "DELETE_COMPLETE",
+			Tags: [{ Key: "DokployDeployment", Value: site.awsDeploymentId }],
+		};
+		for (const mismatch of [
+			{ StackStatus: "DELETE_IN_PROGRESS" },
+			{ StackId: "foreign" },
+			{ StackName: "another" },
+			{ Tags: [] },
+		]) {
+			deletedStack = { ...prior, ...mismatch };
+			calls.length = 0;
+			await assert.rejects(provision());
+			assert.equal(site.cfStackId, "unique-id");
+			assert.deepEqual(calls, [
+				"DescribeStacksCommand",
+				"DescribeStacksCommand",
+			]);
+		}
+		deletedStack = prior;
+		calls.length = 0;
+		await provision();
+		assert.deepEqual(calls.slice(0, 3), [
+			"DescribeStacksCommand",
+			"DescribeStacksCommand",
+			"CreateStackCommand",
+		]);
+		assert.equal(site.cfStackId, "replacement-id");
+		assert.equal(site.status, "active");
+	} finally {
+		Object.assign(site, original);
+		missingStack = false;
+		deletedStack = undefined;
+		stackStatus = undefined;
 		failures.clear();
 	}
 });

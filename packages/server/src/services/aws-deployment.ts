@@ -472,10 +472,40 @@ async function deployCloudFormationStack(
 	} catch (error) {
 		if (!stackMissing(error)) throw error;
 	}
-	if (!stack && config.cfStackId)
-		throw new Error("Original stack is unavailable");
-
 	const tags = [{ Key: "DokployDeployment", Value: config.awsDeploymentId }];
+	const owned = (candidate: Stack) =>
+		candidate.Tags?.some(
+			(t) =>
+				t.Key === "DokployDeployment" && t.Value === config.awsDeploymentId,
+		);
+	if (!stack && config.cfStackId) {
+		// A rollback deletion can finish after the waiter times out. A name
+		// lookup no longer finds it, but the ARN still identifies the deleted stack.
+		if (
+			config.cfStackName !== stackName ||
+			config.cloudfrontDistributionId ||
+			config.route53HostedZoneId
+		)
+			throw new Error("Original stack is unavailable");
+		const { Stacks } = await cfn.send(
+			new DescribeStacksCommand({ StackName: config.cfStackId }),
+		);
+		const prior = Stacks?.[0];
+		if (
+			!prior ||
+			prior.StackId !== config.cfStackId ||
+			prior.StackName !== stackName ||
+			prior.StackStatus !== "DELETE_COMPLETE" ||
+			!owned(prior)
+		)
+			throw new Error("Cannot verify deletion of the original stack");
+		await updateAwsDeployment(
+			config.awsDeploymentId,
+			{ cfStackId: null },
+			config.updatedAt,
+		);
+	}
+
 	if (
 		stack &&
 		(!stack.StackId ||
@@ -483,9 +513,7 @@ async function deployCloudFormationStack(
 				? stack.StackId !== config.cfStackId
 				: stack.StackName !== config.cfStackName ||
 					stack.StackName !== stackName) ||
-			!stack.Tags?.some(
-				(t) => t.Key === tags[0]?.Key && t.Value === config.awsDeploymentId,
-			))
+			!owned(stack))
 	)
 		throw new Error("Existing stack does not belong to this deployment");
 	// Persist only after a successful ownership check or confirmed absence.
