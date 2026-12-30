@@ -102,6 +102,8 @@ class Client {
 				missingStack = false;
 				return { StackId: "replacement-id" };
 			}
+			if (["CREATE_FAILED", "ROLLBACK_FAILED"].includes(stackStatus))
+				stackStatus = "CREATE_COMPLETE";
 			rolledBack = false;
 			return { StackId: "unique-id" };
 		}
@@ -176,12 +178,16 @@ const mocks = {
 		query: { awsDeployments: { findFirst: find } },
 		update: () => ({
 			set: (data) => ({
-				where: () => ({
-					returning: () =>
-						data.route53HostedZoneId && failures.has("reserveZone")
-							? []
-							: [Object.assign(site, data)],
-				}),
+				where: () => {
+					if (data.status === "provisioning" && failures.has("start"))
+						throw failures.get("start");
+					return {
+						returning: () =>
+							data.route53HostedZoneId && failures.has("reserveZone")
+								? []
+								: [Object.assign(site, data)],
+					};
+				},
 			}),
 		}),
 	},
@@ -193,7 +199,13 @@ const mocks = {
 	lt: () => null,
 	provisionExpired: () => false,
 	withServerSftp: () => null,
-	TRPCError: Error,
+	TRPCError: class extends Error {
+		constructor({ message, code }) {
+			super(message);
+			this.code = code;
+		}
+	},
+	startAWSProvisioning: (...args) => service.startAWSProvisioning(...args),
 	default: { lookup: () => null },
 	synthesizeStaticSiteTemplate: (params) => {
 		templates = params;
@@ -258,7 +270,7 @@ for (const n of [
 	"scanRepository",
 	"updateAwsDeployment",
 ])
-	mocks[n] = () => site;
+	mocks[n] = n === "provisionAWSInfrastructure" ? async () => site : () => site;
 const commands = [
 	"CreateStack",
 	"DeleteStack",
@@ -1097,5 +1109,114 @@ test("a timed-out rollback deletion resumes only after AWS confirms the saved st
 		deletedStack = undefined;
 		stackStatus = undefined;
 		failures.clear();
+	}
+});
+
+for (const failure of ["CREATE_FAILED", "ROLLBACK_FAILED"]) {
+	test(
+		"retry replaces an owned initial " +
+			failure +
+			" stack without attempting an update",
+		async () => {
+			const original = { ...site };
+			try {
+				Object.assign(site, {
+					cfStackName: "dokploy-example-abc123",
+					cfStackId: "unique-id",
+					cloudfrontDistributionId: null,
+					cloudfrontDomainName: null,
+					route53HostedZoneId: null,
+					subdomain: null,
+					status: "error",
+				});
+				stackStatus = failure;
+				const retry = () =>
+					service.provisionAWSInfrastructure(
+						site.awsDeploymentId,
+						"example",
+						() => {},
+					);
+				stackOwner = "another";
+				calls.length = 0;
+				await assert.rejects(retry(), /does not belong/);
+				assert.deepEqual(calls, ["DescribeStacksCommand"]);
+				stackOwner = site.awsDeploymentId;
+				calls.length = 0;
+				await retry();
+				assert.deepEqual(calls.slice(0, 4), [
+					"DescribeStacksCommand",
+					"DeleteStackCommand",
+					"wait",
+					"CreateStackCommand",
+				]);
+				assert.equal(site.status, "active");
+			} finally {
+				Object.assign(site, original);
+				stackOwner = site.awsDeploymentId;
+				stackStatus = undefined;
+			}
+		},
+	);
+}
+test("provision reports failed database acquisition before acknowledging a background job", async () => {
+	const original = { ...site };
+	try {
+		site.status = "pending";
+		failures.set("start", Error("private database message"));
+		calls.length = 0;
+		await assert.rejects(
+			router.provision({
+				input: { applicationId: "site" },
+				ctx: { session: { activeOrganizationId: "org" } },
+			}),
+			/start AWS provisioning/,
+		);
+		assert.deepEqual(calls, []);
+		assert.equal(site.status, "error");
+		assert.match(site.provisioningLog, /start AWS provisioning/);
+	} finally {
+		Object.assign(site, original);
+		failures.clear();
+	}
+});
+test("administrator diagnostics distinguish AWS failures without echoing secrets", async () => {
+	const original = { ...site };
+	const key = process.env.DOKPLOY_AWS_ENCRYPTION_KEY;
+	const provision = () =>
+		service.provisionAWSInfrastructure(
+			site.awsDeploymentId,
+			"example",
+			() => {},
+		);
+	try {
+		for (const [name, pattern] of [
+			["InvalidClientTokenId", /credentials/],
+			["AccessDeniedException", /permissions/],
+			["InvalidRegion", /region/],
+			["ValidationError", /CloudFormation/],
+		]) {
+			failures.set(
+				"DescribeStacksCommand",
+				Object.assign(Error("private service response"), { name }),
+			);
+			await assert.rejects(provision());
+			assert.match(site.provisioningLog, pattern);
+			assert.doesNotMatch(site.provisioningLog, /private/);
+		}
+		failures.clear();
+		missingStack = true;
+		site.cfStackId = "unique-id";
+		site.cloudfrontDistributionId = "cdn";
+		await assert.rejects(provision());
+		assert.match(site.provisioningLog, /Original stack is unavailable/);
+		missingStack = false;
+		process.env.DOKPLOY_AWS_ENCRYPTION_KEY = randomBytes(32).toString("base64");
+		await assert.rejects(provision());
+		assert.match(site.provisioningLog, /decrypt.*DOKPLOY_AWS_ENCRYPTION_KEY/);
+	} finally {
+		Object.assign(site, original);
+		process.env.DOKPLOY_AWS_ENCRYPTION_KEY = key;
+		failures.clear();
+		missingStack = false;
 	}
 });

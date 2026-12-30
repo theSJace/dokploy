@@ -5,10 +5,10 @@ import {
 	findAwsDeploymentByApplicationId,
 	findAwsDeploymentById,
 	getBuildAppDirectory,
-	provisionAWSInfrastructure,
 	provisionExpired,
 	removeAwsDeployment,
 	scanRepository,
+	startAWSProvisioning,
 	updateAwsDeployment,
 	withServerSftp,
 } from "@dokploy/server";
@@ -149,12 +149,7 @@ export const awsDeploymentRouter = createTRPCRouter({
 					code: "CONFLICT",
 					message: "Already provisioning",
 				});
-			// Provision in the background — status updates happen via DB
-			provisionAWSInfrastructure(
-				config.awsDeploymentId,
-				application.appName,
-			).catch(console.error);
-
+			await startAWSProvisioning(config, application.appName);
 			return { message: "Provisioning started" };
 		}),
 

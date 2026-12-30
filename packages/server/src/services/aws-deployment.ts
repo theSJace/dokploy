@@ -85,18 +85,25 @@ function seal(value: string, context: string) {
 	]).toString("base64");
 }
 function openSecret(value: string, context: string) {
-	const bytes = Buffer.from(value, "base64");
-	const decipher = createDecipheriv(
-		"aes-256-gcm",
-		storageKey(),
-		bytes.subarray(0, 12),
-	);
-	decipher.setAAD(Buffer.from(context));
-	decipher.setAuthTag(bytes.subarray(-16));
-	return Buffer.concat([
-		decipher.update(bytes.subarray(12, -16)),
-		decipher.final(),
-	]).toString("utf8");
+	const key = storageKey();
+	try {
+		const bytes = Buffer.from(value, "base64");
+		const decipher = createDecipheriv(
+			"aes-256-gcm",
+			key,
+			bytes.subarray(0, 12),
+		);
+		decipher.setAAD(Buffer.from(context));
+		decipher.setAuthTag(bytes.subarray(-16));
+		return Buffer.concat([
+			decipher.update(bytes.subarray(12, -16)),
+			decipher.final(),
+		]).toString("utf8");
+	} catch {
+		throw new Error(
+			"Cannot decrypt AWS credentials. Check DOKPLOY_AWS_ENCRYPTION_KEY or re-enter credentials.",
+		);
+	}
 }
 export function sealAwsCredentials(
 	config: Pick<
@@ -534,8 +541,19 @@ async function deployCloudFormationStack(
 		);
 	// A failed initial create cannot be updated. Never remove a working stack
 	// or a stack whose identity has changed since DescribeStacks.
-	if (stack?.StackStatus === "ROLLBACK_COMPLETE") {
-		if (!stack.StackId || stackName !== config.cfStackName)
+	if (
+		stack &&
+		(stack.StackStatus === "ROLLBACK_COMPLETE" ||
+			stack.StackStatus === "CREATE_FAILED" ||
+			stack.StackStatus === "ROLLBACK_FAILED")
+	) {
+		if (
+			!stack.StackId ||
+			stack.StackName !== stackName ||
+			stackName !== config.cfStackName ||
+			config.cloudfrontDistributionId ||
+			config.route53HostedZoneId
+		)
 			throw new Error("Cannot verify failed stack identity");
 		const target = { StackName: stack.StackId };
 		await cfn.send(new DeleteStackCommand(target));
@@ -552,6 +570,10 @@ async function deployCloudFormationStack(
 	}
 
 	if (stack) {
+		if (stack.StackStatus?.endsWith("_IN_PROGRESS"))
+			throw new Error(
+				"CloudFormation operation still in progress. Retry after it finishes.",
+			);
 		await logFn("[AWS] Updating existing CloudFormation stack…");
 		try {
 			await cfn.send(
@@ -733,20 +755,130 @@ export const provisionRoute53Subdomain = async (
 export const provisionExpired = (config: AwsDeployment) =>
 	config.status === "provisioning" &&
 	config.updatedAt.getTime() < Date.now() - 3600000;
+// Only known, non-sensitive diagnostics may reach the database and build logs.
+function provisioningMessage(error: unknown) {
+	const cause = error instanceof Error ? error.message : "";
+	if (cause.startsWith("Could not find a Route 53 hosted zone"))
+		return "No matching public Route 53 hosted zone. Check the domain and AWS account.";
+	if (cause.startsWith("Configure DOKPLOY_AWS_ENCRYPTION_KEY"))
+		return "Configure DOKPLOY_AWS_ENCRYPTION_KEY on the server.";
+	if (
+		[
+			"DNS name already belongs to another target",
+			"The original Route 53 hosted zone no longer matches",
+			"Existing stack does not belong to this deployment",
+			"CloudFormation operation timed out",
+			"Original stack is unavailable",
+			"New credentials must access the original deployment stack",
+			"Cannot verify stack identity",
+			"Cannot verify failed stack identity",
+			"Cannot verify deletion of the original stack",
+			"Missing or inconsistent stack outputs",
+			"Missing stack ARN",
+			"Missing stack identity",
+			"Stack deleted during provisioning",
+			"CloudFormation operation still in progress. Retry after it finishes.",
+			"Cannot decrypt AWS credentials. Check DOKPLOY_AWS_ENCRYPTION_KEY or re-enter credentials.",
+		].includes(cause)
+	)
+		return cause;
+	const status = cause.match(
+		/^CloudFormation stack "[^"]+" failed \(([A-Z_]+)\)/,
+	)?.[1];
+	if (status && CF_FAILED.has(status))
+		return `CloudFormation stack reached ${status}. Check stack events before retrying.`;
+	const name = error instanceof Error ? error.name : "";
+	if (
+		[
+			"InvalidClientTokenId",
+			"UnrecognizedClientException",
+			"SignatureDoesNotMatch",
+			"InvalidAccessKeyId",
+			"ExpiredToken",
+			"ExpiredTokenException",
+			"CredentialsProviderError",
+		].some((code) => code === name || code === cause)
+	)
+		return "AWS rejected the credentials. Check the access key, secret and expiration.";
+	if (
+		["AccessDenied", "AccessDeniedException", "UnauthorizedOperation"].includes(
+			name,
+		)
+	)
+		return "AWS denied access. Check IAM permissions for the deployment account.";
+	if (
+		["InvalidRegion", "InvalidEndpoint", "UnknownEndpoint"].includes(name) ||
+		cause === "Region is missing" ||
+		(error instanceof Error && "code" in error && error.code === "ENOTFOUND")
+	)
+		return "Cannot reach the AWS endpoint. Check the configured region and network.";
+	if (name === "ValidationError")
+		return "AWS rejected the CloudFormation settings. Check the region, bucket name and stack events.";
+	return "Provisioning failed. Check the CloudFormation events and deployment settings.";
+}
+
+async function claimProvisioning(awsDeploymentId: string, expected?: Date) {
+	try {
+		return await updateAwsDeployment(
+			awsDeploymentId,
+			{ status: "provisioning", provisioningLog: null },
+			undefined,
+			expected,
+		);
+	} catch (error) {
+		if (error instanceof TRPCError && error.code === "CONFLICT") throw error;
+		const message =
+			"Could not start AWS provisioning. Check the database connection and retry.";
+		// A competing request may already have acquired the lease. Only mark
+		// the unchanged snapshot, and surface the error even if storage is down.
+		if (expected) {
+			try {
+				await updateAwsDeployment(
+					awsDeploymentId,
+					{ status: "error", provisioningLog: message },
+					undefined,
+					expected,
+				);
+			} catch {
+				console.warn("Could not record AWS provisioning startup failure");
+			}
+		}
+		throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message });
+	}
+}
+
+// The API acknowledges the request only after acquiring the provisioning lease.
+export async function startAWSProvisioning(
+	snapshot: AwsDeployment,
+	appName: string,
+) {
+	const config = await claimProvisioning(
+		snapshot.awsDeploymentId,
+		snapshot.updatedAt,
+	);
+	void runProvisioning(config, appName, console.log).catch(() =>
+		console.warn("AWS provisioning failed. Check the deployment status."),
+	);
+}
+
 export const provisionAWSInfrastructure = async (
 	awsDeploymentId: string,
 	appName: string,
 	logFn: (msg: string) => void | Promise<void> = console.log,
 	expected?: Date,
-): Promise<AwsDeployment> => {
-	const config = await updateAwsDeployment(
-		awsDeploymentId,
-		{
-			status: "provisioning",
-		},
-		undefined,
-		expected,
+): Promise<AwsDeployment> =>
+	runProvisioning(
+		await claimProvisioning(awsDeploymentId, expected),
+		appName,
+		logFn,
 	);
+
+async function runProvisioning(
+	config: AwsDeployment,
+	appName: string,
+	logFn: (msg: string) => void | Promise<void>,
+): Promise<AwsDeployment> {
+	const { awsDeploymentId } = config;
 	const save = (data: Partial<typeof awsDeployments.$inferInsert>) =>
 		updateAwsDeployment(awsDeploymentId, data, config.updatedAt);
 
@@ -838,18 +970,7 @@ export const provisionAWSInfrastructure = async (
 		await logFn("[AWS] Infrastructure provisioning complete ✓");
 		return active;
 	} catch (err) {
-		const cause = err instanceof Error ? err.message : "";
-		const message = cause.startsWith("Could not find a Route 53 hosted zone")
-			? "No matching public Route 53 hosted zone. Check the domain and AWS account."
-			: cause.startsWith("Configure DOKPLOY_AWS_ENCRYPTION_KEY")
-				? "Configure DOKPLOY_AWS_ENCRYPTION_KEY on the server."
-				: [
-							"DNS name already belongs to another target",
-							"Existing stack does not belong to this deployment",
-							"CloudFormation operation timed out",
-						].includes(cause)
-					? cause
-					: "Provisioning failed. Check the CloudFormation events and deployment settings.";
+		const message = provisioningMessage(err);
 		try {
 			await save({ status: "error", provisioningLog: message });
 		} catch {
@@ -862,7 +983,7 @@ export const provisionAWSInfrastructure = async (
 		}
 		throw err;
 	}
-};
+}
 
 // ---------------------------------------------------------------------------
 // File upload to S3
