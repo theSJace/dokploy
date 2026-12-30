@@ -157,7 +157,16 @@ class Client {
 }
 const find = async () => ({ ...site });
 let locked = false;
+const currentBuild = {
+	deploymentId: "current",
+	status: "running",
+	createdAt: "2026-12-30T10:00:01.000Z",
+};
+let latestBuilds = [currentBuild];
 const mocks = {
+	deployments: {},
+	desc: () => null,
+	isNull: () => null,
 	applications: {},
 	db: {
 		transaction: async (fn) => {
@@ -165,6 +174,15 @@ const mocks = {
 			locked = true;
 			try {
 				return await fn({
+					query: {
+						deployments: {
+							findMany: async ({ limit }) => {
+								assert.equal(locked, true);
+								assert.equal(limit, 2);
+								return latestBuilds.slice(0, limit);
+							},
+						},
+					},
 					update: () => ({ set: () => ({ where: () => {} }) }),
 					delete: () => ({ where: () => {} }),
 					select: () => ({
@@ -410,7 +428,13 @@ test("an errored deployment retries the failed initial stack before S3", async (
 		cfStackName: "dokploy-example-abc123",
 		cfStackId: "unique-id",
 	});
-	await service.deployStaticToAWS({ ...site }, "example", dir, () => {});
+	await service.deployStaticToAWS(
+		{ ...site },
+		"example",
+		dir,
+		() => {},
+		"current",
+	);
 	assert.deepEqual(calls.slice(0, 7), [
 		"DescribeStacksCommand",
 		"DeleteStackCommand",
@@ -453,7 +477,7 @@ test("HEAD races preserve create-only writes and access failures still abort", a
 });
 test("stale assets survive invalidation failure, timeout and concurrent replacement", async () => {
 	const deploy = () =>
-		service.deployStaticToAWS({ ...site }, "example", dir, () => {});
+		service.deployStaticToAWS({ ...site }, "example", dir, () => {}, "current");
 	try {
 		for (const stage of ["CreateInvalidationCommand", "waitInvalidation"]) {
 			failures.set(stage, Error("invalidation failed"));
@@ -689,21 +713,84 @@ test("publishing rejects stale settings and overlapping deployments", async () =
 			"site",
 			dir,
 			() => {},
+			"current",
 		),
 		/settings changed/,
 	);
 	assert.deepEqual(calls, []);
 	let checked = false;
-	await service.deployStaticToAWS({ ...site }, "site", dir, async () => {
-		if (!checked) {
-			checked = true;
-			await assert.rejects(
-				service.deployStaticToAWS({ ...site }, "site", dir, () => {}),
-				/already locked/,
-			);
-		}
-	});
+	await service.deployStaticToAWS(
+		{ ...site },
+		"site",
+		dir,
+		async () => {
+			if (!checked) {
+				checked = true;
+				await assert.rejects(
+					service.deployStaticToAWS(
+						{ ...site },
+						"site",
+						dir,
+						() => {},
+						"current",
+					),
+					/already locked/,
+				);
+			}
+		},
+		"current",
+	);
 	assert.ok(checked);
+});
+test("an older build cannot overwrite or prune a newer release after the lock is released", async () => {
+	const older = { ...site },
+		newer = { ...site };
+	const previous = {
+		...currentBuild,
+		deploymentId: "older",
+		createdAt: "2026-12-30T10:00:00.000Z",
+	};
+	try {
+		latestBuilds = [currentBuild, previous];
+		calls.length = 0;
+		await service.deployStaticToAWS(newer, "site", dir, () => {}, "current");
+		assert.ok(calls.includes("upload"));
+		assert.equal(locked, false);
+		latestBuilds = [{ ...currentBuild, status: "done" }, previous];
+		calls.length = 0;
+		await assert.rejects(
+			service.deployStaticToAWS(older, "site", dir, () => {}, "older"),
+			/superseded/,
+		);
+		assert.deepEqual(calls, []);
+	} finally {
+		latestBuilds = [currentBuild];
+	}
+});
+test("missing, cancelled and tied deployment records cannot publish", async () => {
+	try {
+		for (const records of [
+			[],
+			[{ ...currentBuild, status: "cancelled" }],
+			[currentBuild, { ...currentBuild, deploymentId: "concurrent" }],
+		]) {
+			latestBuilds = records;
+			calls.length = 0;
+			await assert.rejects(
+				service.deployStaticToAWS(
+					{ ...site },
+					"site",
+					dir,
+					() => {},
+					"current",
+				),
+				/superseded/,
+			);
+			assert.deepEqual(calls, []);
+		}
+	} finally {
+		latestBuilds = [currentBuild];
+	}
 });
 test("stack creation can recover the missing ARN by matching persisted name and owner", async () => {
 	site.cfStackId = null;

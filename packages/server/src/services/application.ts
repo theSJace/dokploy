@@ -210,6 +210,7 @@ const getCloneCommand = async (
 async function publishStatic(
 	application: Awaited<ReturnType<typeof findApplicationById>>,
 	log: string,
+	deploymentId: string,
 ) {
 	const serverId = application.buildServerId || application.serverId;
 	const config = await findAwsDeploymentByApplicationId(
@@ -232,13 +233,19 @@ async function publishStatic(
 					withServerSftp(serverId, (sftp) => downloadOutput(sftp, from, to))
 			: undefined,
 		publish: (dir) =>
-			deployStaticToAWS(config, application.appName, dir, async (message) => {
-				try {
-					await appendDeploymentLog({ logPath: log }, serverId, [message]);
-				} catch {
-					console.warn("Could not write AWS deployment log");
-				}
-			}),
+			deployStaticToAWS(
+				config,
+				application.appName,
+				dir,
+				async (message) => {
+					try {
+						await appendDeploymentLog({ logPath: log }, serverId, [message]);
+					} catch {
+						console.warn("Could not write AWS deployment log");
+					}
+				},
+				deploymentId,
+			),
 	});
 }
 
@@ -298,7 +305,11 @@ export const deployApplication = async ({
 		if (!stillExists) return;
 
 		if (application.deploymentTarget === "aws_static") {
-			await publishStatic(application, deployment.logPath);
+			await publishStatic(
+				application,
+				deployment.logPath,
+				deployment.deploymentId,
+			);
 		} else {
 			await mechanizeDockerContainer(application);
 			await appendDeploymentLog(
@@ -399,7 +410,11 @@ export const rebuildApplication = async ({
 		if (!stillExists) return;
 
 		if (application.deploymentTarget === "aws_static") {
-			await publishStatic(application, deployment.logPath);
+			await publishStatic(
+				application,
+				deployment.logPath,
+				deployment.deploymentId,
+			);
 		} else {
 			await mechanizeDockerContainer(application);
 			await appendDeploymentLog(

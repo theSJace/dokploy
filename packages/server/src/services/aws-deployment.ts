@@ -49,9 +49,13 @@ import {
 } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 import { db } from "@dokploy/server/db";
-import { applications, awsDeployments } from "@dokploy/server/db/schema";
+import {
+	applications,
+	awsDeployments,
+	deployments,
+} from "@dokploy/server/db/schema";
 import { TRPCError } from "@trpc/server";
-import { and, eq, lt, ne, or } from "drizzle-orm";
+import { and, desc, eq, isNull, lt, ne, or } from "drizzle-orm";
 import mime from "mime-types";
 import type { AwsDeployment } from "../db/schema/aws-deployment";
 import { synthesizeStaticSiteTemplate } from "./aws-cdk-stack";
@@ -1197,7 +1201,8 @@ export const deployStaticToAWS = async (
 	snapshot: AwsDeployment,
 	appName: string,
 	localPublishDir: string,
-	logFn: (msg: string) => void | Promise<void> = console.log,
+	logFn: (msg: string) => void | Promise<void>,
+	deploymentId: string,
 ): Promise<void> => {
 	let config = snapshot;
 	if (
@@ -1228,6 +1233,27 @@ export const deployStaticToAWS = async (
 		)
 			throw new Error(
 				"AWS settings changed during build. Rebuild before publishing.",
+			);
+		// Settings can stay unchanged across builds. Check the deployment rows
+		// under the publication lock, including builds that already finished.
+		// Equal creation timestamps cannot establish a safe order.
+		const [latest, previous] = await tx.query.deployments.findMany({
+			columns: { deploymentId: true, createdAt: true, status: true },
+			where: and(
+				eq(deployments.applicationId, locked.applicationId),
+				isNull(deployments.previewDeploymentId),
+			),
+			orderBy: desc(deployments.createdAt),
+			limit: 2,
+		});
+		if (
+			!latest ||
+			latest.deploymentId !== deploymentId ||
+			latest.status !== "running" ||
+			latest.createdAt === previous?.createdAt
+		)
+			throw new Error(
+				"AWS deployment superseded or no longer active. Rebuild before publishing.",
 			);
 		const prune = await syncStaticFilesWithS3(locked, localPublishDir, logFn);
 		await invalidateCloudFrontCache(locked, logFn);
