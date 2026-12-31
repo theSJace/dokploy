@@ -8,10 +8,11 @@ import type { SFTPWrapper } from "ssh2";
 // Docker receives a generated recipe, never a repository Dockerfile. No host
 // mounts, AWS environment, SSH forwarding or Docker socket enter the build.
 export function staticRecipe(command: string, directory: string) {
-	if (path.isAbsolute(directory.trim()))
+	// Removing "./" can expose an absolute Docker path, including "/" itself.
+	const relative = directory.trim().replace(/^\.\//, "");
+	if (path.posix.isAbsolute(relative))
 		throw new Error("Publish directory must be relative");
-	const output =
-		directory.trim().replace(/^\.\//, "").replace(/\/$/, "") || ".";
+	const output = relative.replace(/\/$/, "") || ".";
 	if (
 		!/^[\w./-]+$/.test(output) ||
 		output.startsWith("-") ||
@@ -19,7 +20,8 @@ export function staticRecipe(command: string, directory: string) {
 	) {
 		throw new Error("Publish directory must be inside the project");
 	}
-	if (path.normalize(output) === "." && command.trim())
+	const source = path.posix.resolve("/workspace", output);
+	if (source === "/workspace" && command.trim())
 		throw new Error("Choose a dedicated output directory for builds");
 	const build = command.trim();
 	const ruby = /^bundle\s/.test(build);
@@ -66,14 +68,14 @@ export function staticRecipe(command: string, directory: string) {
 		'RUN --network=none test "$(realpath ' +
 			output +
 			')" = ' +
-			path.resolve("/workspace", output) +
+			source +
 			" && test -d " +
 			output +
 			' && test -z "$(find ' +
 			output +
 			' ! -type d ! -type f -print -quit)"',
 		"FROM scratch",
-		`COPY --from=builder ${path.resolve("/workspace", output)}/ /`,
+		`COPY --from=builder ${source}/ /`,
 	);
 	return `${lines.join("\n")}\n`;
 }

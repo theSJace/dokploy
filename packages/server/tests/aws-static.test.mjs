@@ -512,6 +512,19 @@ test("build tools follow the requested site and isolate build scripts", () => {
 	assert.match(recipe, /RUN --network=none .*npm run build/);
 	assert.throws(() => build.staticRecipe("", "../outside"));
 });
+test("publish paths stay inside the builder workspace after stripping ./", () => {
+	assert.ok(build);
+	for (const directory of [".//tmp", " .///tmp/ ", ".//", "/tmp", "../tmp"]) {
+		for (const command of ["npm run build", ""]) {
+			assert.throws(
+				() => build.staticRecipe(command, directory),
+				/Publish directory/,
+			);
+		}
+	}
+	const recipe = build.staticRecipe("npm run build", "./dist/site/");
+	assert.ok(recipe.includes("COPY --from=builder /workspace/dist/site/ /"));
+});
 test("remote output comes from this build and the local copy is removed", async () => {
 	assert.ok(build);
 	let temp;
