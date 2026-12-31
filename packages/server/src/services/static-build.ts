@@ -5,6 +5,34 @@ import path from "node:path";
 import { quote } from "shell-quote";
 import type { SFTPWrapper } from "ssh2";
 
+// A Gemfile is executable Ruby. Only send literal package names and version
+// requirements to the networked resolver, never project code or registry URLs.
+const gemManifest = String.raw`require "json"
+if File.file?("/src/Gemfile.lock")
+  File.write("versions", File.read("/src/Gemfile.lock").scan(/^    ([\w.-]+) \(([\w.-]+)\)$/).map { |n,v| "#{n}-#{v}" }.join("\n"))
+else
+  File.open("Gemfile", "w") do |out|
+    out.puts 'source "https://rubygems.org"'
+    File.foreach("/src/Gemfile") do |line|
+      match = line.match(/^\s*gem\s*\(?\s*['"]([\w.-]+)['"]((?:\s*,\s*['"][0-9.<>=~! A-Za-z_-]+['"])*)/)
+      next unless match
+      args = [match[1]] + match[2].scan(/['"]([^'"]+)['"]/).flatten
+      out.puts "gem " + args.map(&:dump).join(", ")
+    end
+  end
+end`;
+const fetchGems = String.raw`require "net/http"
+versions = File.file?("versions") ? File.readlines("versions", chomp: true) : File.read("Gemfile.lock").scan(/^    ([\w.-]+) \(([\w.-]+)\)$/).map { |n,v| "#{n}-#{v}" }
+Dir.mkdir("cache")
+Net::HTTP.start("rubygems.org", 443, use_ssl: true) do |http|
+  versions.uniq.each do |name|
+    raise "Invalid gem name" unless name.match?(/\A[\w.-]+\z/)
+    response = http.get("/gems/#{name}.gem")
+    response.value
+    File.binwrite("cache/#{name}.gem", response.body)
+  end
+end`;
+
 // Docker receives a generated recipe, never a repository Dockerfile. No host
 // mounts, AWS environment, SSH forwarding or Docker socket enter the build.
 export function staticRecipe(command: string, directory: string) {
@@ -42,20 +70,45 @@ export function staticRecipe(command: string, directory: string) {
 				]
 			: []),
 		"WORKDIR /workspace",
-		"COPY --exclude=.git --exclude=.gitignore --exclude=.github --exclude=.gitattributes --exclude=.editorconfig --exclude=.dockerignore --exclude=README* --exclude=LICENSE* --exclude=CNAME --exclude=.env* --exclude=.npmrc --exclude=*.pem --exclude=*.key --exclude=node_modules --chown=1000:1000 . .",
 		"RUN chown 1000:1000 /workspace",
 		"USER 1000:1000",
 		"ENV HOME=/tmp",
 	];
+	if (build && !hugo && !image) {
+		lines.push("WORKDIR /tmp/deps");
+		if (ruby) {
+			lines.push(
+				`RUN --network=none --mount=type=bind,target=/src ${JSON.stringify(["ruby", "-e", gemManifest])}`,
+				"RUN if [ -f Gemfile ]; then bundle lock; fi",
+				`RUN ${JSON.stringify(["ruby", "-e", fetchGems])}`,
+			);
+		} else {
+			lines.push(
+				"RUN --network=none --mount=type=bind,target=/src if [ -f /src/package.json ]; then cp /src/package.json .; if [ -f /src/package-lock.json ]; then cp /src/package-lock.json .; fi; fi",
+				"RUN if [ -f package.json ]; then npm install --include=dev --ignore-scripts --no-audit --no-fund; fi",
+			);
+		}
+		lines.push("WORKDIR /workspace");
+	}
+	lines.push(
+		"COPY --exclude=.git --exclude=.gitignore --exclude=.github --exclude=.gitattributes --exclude=.editorconfig --exclude=.dockerignore --exclude=README* --exclude=LICENSE* --exclude=CNAME --exclude=.env* --exclude=.npmrc --exclude=*.pem --exclude=*.key --exclude=node_modules --chown=1000:1000 . .",
+	);
 	if (build) {
 		if (ruby)
 			lines.push(
 				"ENV BUNDLE_PATH=/tmp/bundle",
+				...(!image
+					? [
+							"RUN --network=none mkdir -p vendor/cache && cp /tmp/deps/cache/*.gem vendor/cache/",
+						]
+					: []),
 				"RUN --network=none bundle install --local",
 			);
 		else if (!hugo) {
 			lines.push(
-				"RUN --network=none if [ -f package.json ]; then npm install --offline --include=dev --ignore-scripts; fi",
+				image
+					? "RUN --network=none if [ -f package.json ]; then npm install --offline --include=dev --ignore-scripts; fi"
+					: "RUN --network=none if [ -d /tmp/deps/node_modules ]; then mv /tmp/deps/node_modules .; fi",
 				"RUN --network=none if [ -f package.json ]; then npm rebuild; fi",
 			);
 		}

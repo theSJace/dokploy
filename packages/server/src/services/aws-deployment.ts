@@ -43,8 +43,10 @@ import {
 } from "@aws-sdk/client-route-53";
 import {
 	DeleteObjectCommand,
+	GetObjectTaggingCommand,
 	HeadObjectCommand,
 	ListObjectsV2Command,
+	PutObjectTaggingCommand,
 	S3Client,
 } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
@@ -1073,6 +1075,22 @@ export const syncStaticFilesWithS3 = async (
 		throw new Error("Refusing to publish an empty directory");
 	if (!localKeys.has("index.html"))
 		throw new Error("Static site requires index.html at the publish root");
+	// CloudFront forwards slashless paths unchanged. Publish HTML aliases
+	// without shadowing literal files. Prefer flat exports over directory indexes.
+	const sources = new Map([...localKeys].map((key) => [key, key]));
+	for (const key of localKeys) {
+		if (key.endsWith(".html") && key !== "index.html") {
+			const alias = key.slice(0, -".html".length);
+			if (!localKeys.has(alias)) sources.set(alias, key);
+		}
+	}
+	for (const key of localKeys) {
+		if (key.endsWith("/index.html")) {
+			const alias = key.slice(0, -"/index.html".length);
+			if (!sources.has(alias)) sources.set(alias, key);
+		}
+	}
+	const isPage = (key: string) => /\.html?$/i.test(key);
 	// ── Step 2: List all existing S3 keys (paginated) ─────────────────────
 	const existingKeys = new Set<string>();
 	let continuationToken: string | undefined;
@@ -1091,6 +1109,7 @@ export const syncStaticFilesWithS3 = async (
 
 	// Check ownership before the first write, including keys we will replace.
 	const stale = new Map<string, string>();
+	const assets = new Set<string>();
 	const versions = new Map<string, string>();
 	await inBatches([...existingKeys], async (key) => {
 		const object = await s3
@@ -1109,21 +1128,22 @@ export const syncStaticFilesWithS3 = async (
 			});
 		// A concurrent deletion makes this a new key. IfNoneMatch still protects a recreation.
 		if (!object) return;
-		if (localKeys.has(key)) {
+		if (sources.has(key)) {
 			if (object.Metadata?.dokploy !== config.awsDeploymentId || !object.ETag)
 				throw new Error("Refusing to replace an unowned S3 object");
 			versions.set(key, object.ETag);
 		} else if (
 			object.Metadata?.dokploy === config.awsDeploymentId &&
 			object.ETag
-		)
+		) {
 			stale.set(key, object.ETag);
+			if (!isPage(key) && object.ContentType?.split(";")[0] !== "text/html")
+				assets.add(key);
+		}
 	});
-	await logFn(
-		`[AWS] Uploading ${localFiles.length} files to s3://${bucketName}…`,
-	);
+	await logFn(`[AWS] Uploading ${sources.size} files to s3://${bucketName}…`);
 	const publish = async (key: string) => {
-		const filePath = path.join(localDir, key);
+		const filePath = path.join(localDir, sources.get(key) ?? key);
 		const version = versions.get(key);
 		await new Upload({
 			client: s3,
@@ -1131,24 +1151,67 @@ export const syncStaticFilesWithS3 = async (
 				Bucket: bucketName,
 				Key: key,
 				Body: createReadStream(filePath),
-				ContentType: mime.lookup(filePath) || "application/octet-stream",
+				...(isPage(filePath) ? { CacheControl: "no-cache" } : {}),
+				ContentType: isPage(filePath)
+					? "text/html"
+					: mime.lookup(filePath) || "application/octet-stream",
 				Metadata: { dokploy: config.awsDeploymentId },
 				...(version ? { IfMatch: version } : { IfNoneMatch: "*" }),
 			},
 		}).done();
 	};
 	await inBatches(
-		[...localKeys].filter((k) => k !== "index.html"),
+		[...localKeys].filter((k) => !isPage(k)),
+		publish,
+	);
+	await inBatches(
+		[...sources]
+			.filter(([key, file]) => key !== "index.html" && isPage(file))
+			.map(([key]) => key),
 		publish,
 	);
 	await publish("index.html");
 	await logFn(
-		`[AWS] Sync complete — ${localFiles.length} uploaded, ${stale.size} pending cleanup`,
+		`[AWS] Sync complete — ${sources.size} uploaded, ${stale.size} pending cleanup`,
 	);
 	return async () => {
+		let removed = 0;
 		await inBatches([...stale.keys()], async (key) => {
 			const etag = stale.get(key);
 			if (!etag) return;
+			// Start the grace period after successful invalidation, not at upload.
+			// A new PUT replaces the object's tags if the asset becomes live again.
+			if (assets.has(key)) {
+				try {
+					const object = { Bucket: bucketName, Key: key };
+					const { TagSet = [] } = await s3.send(
+						new GetObjectTaggingCommand(object),
+					);
+					const tag = "dokploy-stale-since";
+					const since = Number(TagSet.find((t) => t.Key === tag)?.Value);
+					if (!Number.isSafeInteger(since) || since <= 0) {
+						const keep = TagSet.filter((t) => t.Key !== tag);
+						if (keep.length < 10)
+							await s3.send(
+								new PutObjectTaggingCommand({
+									...object,
+									Tagging: {
+										TagSet: [...keep, { Key: tag, Value: String(Date.now()) }],
+									},
+								}),
+							);
+						return;
+					}
+					if (Date.now() - since < 24 * 60 * 60 * 1000) return;
+				} catch (error) {
+					if (!(error instanceof Error) || error.name !== "AccessDenied")
+						throw error;
+					await logFn(
+						"[AWS] Retaining stale asset. Grant s3:GetObjectTagging and s3:PutObjectTagging for delayed cleanup.",
+					);
+					return;
+				}
+			}
 			await s3.send(
 				new DeleteObjectCommand({
 					Bucket: bucketName,
@@ -1156,8 +1219,9 @@ export const syncStaticFilesWithS3 = async (
 					IfMatch: etag,
 				}),
 			);
+			removed++;
 		});
-		if (stale.size) await logFn(`[AWS] Removed ${stale.size} stale file(s)`);
+		if (removed) await logFn(`[AWS] Removed ${removed} stale file(s)`);
 	};
 };
 

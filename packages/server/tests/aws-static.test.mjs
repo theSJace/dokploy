@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import {
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
@@ -25,6 +26,10 @@ let deletedStack;
 let missingOutputs = false;
 let collision = false;
 const uploaded = [];
+const objects = new Map();
+let staleAsset = false;
+let assetTags = [];
+
 let headCount = 0;
 let peakHeads = 0;
 let conflict = false;
@@ -128,7 +133,7 @@ class Client {
 		if (name === "ListObjectsV2Command")
 			return {
 				Contents: [
-					{ Key: "old.html" },
+					{ Key: staleAsset ? "assets/app-abc123.js" : "old.html" },
 					{ Key: "manual.html" },
 					...(collision ? [{ Key: "index.html" }] : []),
 				],
@@ -142,14 +147,18 @@ class Client {
 			return {
 				ETag: '"original"',
 				Metadata:
-					command.input.Key === "old.html"
+					command.input.Key !== "manual.html" &&
+					command.input.Key !== "index.html"
 						? { dokploy: site.awsDeploymentId }
 						: {},
 			};
+		if (name === "GetObjectTaggingCommand") return { TagSet: assetTags };
+		if (name === "PutObjectTaggingCommand")
+			assetTags = command.input.Tagging.TagSet;
 		if (name === "DeleteObjectCommand")
 			assert.deepEqual(command.input, {
 				Bucket: site.s3BucketName,
-				Key: "old.html",
+				Key: staleAsset ? "assets/app-abc123.js" : "old.html",
 				IfMatch: '"original"',
 			});
 		return {};
@@ -251,6 +260,11 @@ const mocks = {
 			this.body = params.Body;
 			uploadConditions.set(params.Key, params.IfNoneMatch);
 			uploaded.push(params.Key);
+			objects.set(params.Key, {
+				path: params.Body.path,
+				type: params.ContentType,
+				cache: params.CacheControl,
+			});
 		}
 		async done() {
 			peak = Math.max(peak, ++inFlight);
@@ -303,6 +317,8 @@ const commands = [
 	"GetDistribution",
 	"ListObjectsV2",
 	"HeadObject",
+	"GetObjectTagging",
+	"PutObjectTagging",
 ];
 globalThis.awsFixture = mocks;
 const source =
@@ -375,12 +391,46 @@ test("service permissions and credential-free responses", async () => {
 	} finally {
 		deny = false;
 	}
-	for (const role of ["member", "admin"]) {
-		const config = await query(role);
-		assert.equal(config.status, "active");
-		for (const key of ["awsAccessKeyId", "awsSecretAccessKey"])
-			assert.equal(key in config, false);
+	const identifiers = [
+		"parentDomain",
+		"subdomain",
+		"s3BucketName",
+		"cloudfrontDomainName",
+		"cloudfrontDistributionId",
+	];
+	const before = { ...site };
+	try {
+		for (const key of identifiers) site[key] = "private-" + key;
+		for (const role of ["member", "admin"]) {
+			const config = await query(role);
+			assert.equal(config.status, "active");
+			for (const key of identifiers)
+				assert.equal(config[key], role === "member" ? undefined : site[key]);
+			for (const key of ["awsAccessKeyId", "awsSecretAccessKey"])
+				assert.equal(key in config, false);
+		}
+	} finally {
+		for (const key of identifiers) {
+			if (key in before) site[key] = before[key];
+			else delete site[key];
+		}
 	}
+});
+test("polling preserves credentials and edits across status and identity changes", async () => {
+	const { polledFormValues } = await import(
+		"../../../apps/dokploy/src/components/dashboard/application/aws-deployment/aws-form-values.ts"
+	);
+	const saved = {
+		awsRegion: "us-east-1",
+		status: "pending",
+		publishDirectory: "old",
+	};
+	assert.equal(polledFormValues(saved, false).publishDirectory, "old");
+	for (const status of ["pending", "active"])
+		assert.equal(
+			polledFormValues({ ...saved, status, updatedAt: new Date() }, true),
+			undefined,
+		);
 });
 test("empty output leaves S3 untouched", async () => {
 	calls.length = 0;
@@ -420,6 +470,46 @@ test("successful replacement defers conditional deletion", async () => {
 		"upload",
 		"DeleteObjectCommand",
 	]);
+});
+test("stale bundles get a full day after first successful invalidation", async () => {
+	staleAsset = true;
+	assetTags = [{ Key: "keep", Value: "yes" }];
+	try {
+		const prune = await sync();
+		assert.equal(assetTags.length, 1);
+		calls.length = 0;
+		await prune();
+		assert.equal(assetTags[0].Value, "yes");
+		const marker = assetTags.find((t) => t.Key === "dokploy-stale-since");
+		assert.ok(Number(marker.Value) > 0);
+		await (await sync())();
+		assert.ok(!calls.includes("DeleteObjectCommand"));
+		marker.Value = String(Date.now() - 86400001);
+		await (await sync())();
+		assert.equal(calls.at(-1), "DeleteObjectCommand");
+	} finally {
+		staleAsset = false;
+	}
+});
+test("missing tag permissions preserve cached dependencies", async () => {
+	staleAsset = true;
+	failures.set(
+		"GetObjectTaggingCommand",
+		Object.assign(Error("denied"), { name: "AccessDenied" }),
+	);
+	try {
+		calls.length = 0;
+		const logs = [];
+		const prune = await service.syncStaticFilesWithS3(site, dir, (msg) => {
+			logs.push(msg);
+		});
+		await prune();
+		assert.ok(!calls.includes("DeleteObjectCommand"));
+		assert.match(logs.at(-1), /GetObjectTagging/);
+	} finally {
+		failures.clear();
+		staleAsset = false;
+	}
 });
 test("an errored deployment retries the failed initial stack before S3", async () => {
 	calls.length = 0;
@@ -859,23 +949,60 @@ test("framework detection takes precedence over generic tooling", async () => {
 		rmSync(project, { recursive: true });
 	}
 });
-test("dependency installation is offline and build excludes repository metadata", () => {
-	for (const pattern of [".git", ".gitignore", "README*", "LICENSE*"])
-		assert.ok(
-			build.staticRecipe("", ".").includes("--exclude=" + pattern + " "),
-		);
-	assert.match(
-		build.staticRecipe("npm run build", "dist"),
-		/RUN --network=none .*npm install --offline/,
-	);
-	assert.match(
-		build.staticRecipe("bundle exec jekyll build", "_site"),
-		/RUN --network=none bundle install --local/,
-	);
-	assert.match(
-		build.staticRecipe("", "."),
-		/--exclude=.gitignore .*--exclude=README/,
-	);
+test("fresh builders fetch dependencies before copying repository scripts", () => {
+	const node = build.staticRecipe("npm run build", "dist");
+	const ruby = build.staticRecipe("bundle exec jekyll build", "_site");
+	for (const recipe of [node, ruby]) {
+		for (const pattern of [".git", ".gitignore", "README*", "LICENSE*"])
+			assert.ok(recipe.includes("--exclude=" + pattern + " "));
+		const copied = recipe.slice(recipe.indexOf("COPY --exclude"));
+		for (const line of copied.split("\n").filter((l) => l.startsWith("RUN ")))
+			assert.match(line, /^RUN --network=none /);
+	}
+	assert.match(node, /RUN if .*npm install --include=dev --ignore-scripts/);
+	assert.match(node, /RUN --network=none .*npm rebuild/);
+	assert.match(ruby, /RUN --network=none --mount=.*Gemfile/);
+	assert.match(ruby, /RUN if .*bundle lock/);
+	assert.match(ruby, /RUN --network=none bundle install --local/);
+});
+test("a failed asset blocks nested and flat HTML including aliases", async () => {
+	const folder = mkdtempSync(path.join(tmpdir(), "routes-"));
+	try {
+		mkdirSync(path.join(folder, "blog"));
+		for (const key of [
+			"index.html",
+			"about.html",
+			"blog/index.html",
+			"main.js",
+			"literal",
+			"literal.html",
+		])
+			writeFileSync(path.join(folder, key), "site");
+		const publish = () => service.syncStaticFilesWithS3(site, folder, () => {});
+		uploaded.length = 0;
+		failUpload = true;
+		try {
+			await assert.rejects(publish(), /upload failed/);
+		} finally {
+			failUpload = false;
+		}
+		assert.deepEqual(uploaded.sort(), ["literal", "main.js"]);
+		objects.clear();
+		await publish();
+		for (const [alias, file] of [
+			["about", "about.html"],
+			["blog", "blog/index.html"],
+		]) {
+			assert.deepEqual(objects.get(alias), {
+				path: path.join(folder, file),
+				type: "text/html",
+				cache: "no-cache",
+			});
+		}
+		assert.equal(objects.get("literal").path, path.join(folder, "literal"));
+	} finally {
+		rmSync(folder, { recursive: true });
+	}
 });
 test("foreign collisions stop every upload, assets finish before the entry point", async () => {
 	uploaded.length = 0;

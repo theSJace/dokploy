@@ -32,6 +32,7 @@ import {
 	SelectValue,
 } from "~/components/ui/select";
 import { api } from "~/utils/api";
+import { polledFormValues } from "./aws-form-values";
 import { RepoScanRecommendation } from "./repo-scan-recommendation";
 
 const AWS_REGIONS = [
@@ -78,7 +79,10 @@ interface Props {
 	applicationId: string;
 }
 
-export const AwsDeploymentSetup = ({ applicationId }: Props) => {
+export const AwsDeploymentSetup = ({ applicationId }: Props) => (
+	<DeploymentForm key={applicationId} applicationId={applicationId} />
+);
+const DeploymentForm = ({ applicationId }: Props) => {
 	const utils = api.useUtils();
 	const { data: app } = api.application.one.useQuery({ applicationId });
 	const target = api.application.update.useMutation({
@@ -111,22 +115,12 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 		},
 	});
 
-	// Populate form if config already exists
+	// Subscribe during render so polling cannot erase unsaved fields.
+	const { isDirty } = form.formState;
 	useEffect(() => {
-		if (existing) {
-			form.reset({
-				awsAccessKeyId: "",
-				awsSecretAccessKey: "",
-				awsRegion: existing.awsRegion,
-				certificateArn: existing.certificateArn ?? "",
-				parentDomain: existing.parentDomain ?? "",
-				subdomain: existing.subdomain ?? "",
-				buildCommand: existing.buildCommand ?? "npm run build",
-				publishDirectory: existing.publishDirectory ?? "dist",
-				s3BucketName: existing.s3BucketName ?? "",
-			});
-		}
-	}, [existing, form]);
+		const values = polledFormValues(existing, isDirty);
+		if (values) form.reset(values);
+	}, [existing, form, isDirty]);
 
 	const onSubmit = async (values: FormValues) => {
 		await configure({
@@ -142,6 +136,7 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 			s3BucketName: values.s3BucketName || undefined,
 		})
 			.then(() => {
+				form.reset({ ...values, awsAccessKeyId: "", awsSecretAccessKey: "" });
 				toast.success("AWS deployment configuration saved");
 				utils.awsDeployment.getByApplicationId.invalidate({ applicationId });
 			})
@@ -184,10 +179,15 @@ export const AwsDeploymentSetup = ({ applicationId }: Props) => {
 							toast.info("Use server deployment for this project");
 							return;
 						}
-						form.setValue("buildCommand", result.recommendedBuildCommand ?? "");
+						form.setValue(
+							"buildCommand",
+							result.recommendedBuildCommand ?? "",
+							{ shouldDirty: true },
+						);
 						form.setValue(
 							"publishDirectory",
 							result.recommendedPublishDirectory ?? "dist",
+							{ shouldDirty: true },
 						);
 					}}
 				/>

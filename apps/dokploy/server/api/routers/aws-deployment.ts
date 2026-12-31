@@ -106,11 +106,17 @@ export const awsDeploymentRouter = createTRPCRouter({
 				awsRegion: config.awsRegion,
 				certificateArn:
 					ctx.user.role === "member" ? undefined : config.certificateArn,
-				parentDomain: config.parentDomain,
-				subdomain: config.subdomain,
-				s3BucketName: config.s3BucketName,
-				cloudfrontDistributionId: config.cloudfrontDistributionId,
-				cloudfrontDomainName: config.cloudfrontDomainName,
+				parentDomain:
+					ctx.user.role === "member" ? undefined : config.parentDomain,
+				subdomain: ctx.user.role === "member" ? undefined : config.subdomain,
+				s3BucketName:
+					ctx.user.role === "member" ? undefined : config.s3BucketName,
+				cloudfrontDistributionId:
+					ctx.user.role === "member"
+						? undefined
+						: config.cloudfrontDistributionId,
+				cloudfrontDomainName:
+					ctx.user.role === "member" ? undefined : config.cloudfrontDomainName,
 				buildCommand:
 					ctx.user.role === "member" ? undefined : config.buildCommand,
 				publishDirectory: config.publishDirectory,
