@@ -52,19 +52,31 @@ export const awsDeploymentRouter = createTRPCRouter({
 				input.applicationId,
 			);
 			if (existing) {
-				await updateAwsDeployment(existing.awsDeploymentId, {
-					awsAccessKeyId: input.awsAccessKeyId,
-					awsSecretAccessKey: input.awsSecretAccessKey,
-					awsRegion: input.awsRegion,
-					certificateArn: input.certificateArn ?? null,
-					parentDomain: input.parentDomain ?? null,
-					subdomain: input.subdomain ?? null,
-					buildCommand: input.buildCommand,
-					publishDirectory: input.publishDirectory,
-					s3BucketName: input.s3BucketName ?? null,
-					// Reset provisioning state so re-provisioning picks up changes
-					status: "pending",
-				});
+				if (existing.status === "provisioning" && !provisionExpired(existing)) {
+					throw new TRPCError({
+						code: "CONFLICT",
+						message: "Cannot change settings while AWS provisioning is running",
+					});
+				}
+				// Require the same version if provisioning starts after this read.
+				await updateAwsDeployment(
+					existing.awsDeploymentId,
+					{
+						awsAccessKeyId: input.awsAccessKeyId,
+						awsSecretAccessKey: input.awsSecretAccessKey,
+						awsRegion: input.awsRegion,
+						certificateArn: input.certificateArn ?? null,
+						parentDomain: input.parentDomain ?? null,
+						subdomain: input.subdomain ?? null,
+						buildCommand: input.buildCommand,
+						publishDirectory: input.publishDirectory,
+						s3BucketName: input.s3BucketName ?? null,
+						// Reset provisioning state so re-provisioning picks up changes
+						status: "pending",
+					},
+					undefined,
+					existing.updatedAt,
+				);
 				return;
 			}
 

@@ -225,7 +225,7 @@ const mocks = {
 	ne: () => null,
 	or: () => null,
 	lt: () => null,
-	provisionExpired: () => false,
+	provisionExpired: (config) => service.provisionExpired(config),
 	withServerSftp: () => null,
 	TRPCError: class extends Error {
 		constructor({ message, code }) {
@@ -301,9 +301,10 @@ for (const n of [
 	"provisionAWSInfrastructure",
 	"removeAwsDeployment",
 	"scanRepository",
-	"updateAwsDeployment",
 ])
 	mocks[n] = n === "provisionAWSInfrastructure" ? async () => site : () => site;
+const configurationWrites = [];
+mocks.updateAwsDeployment = (...args) => configurationWrites.push(args);
 const commands = [
 	"CreateStack",
 	"DeleteStack",
@@ -1574,6 +1575,35 @@ for (const failure of ["CREATE_FAILED", "ROLLBACK_FAILED"]) {
 		},
 	);
 }
+test("configure rejects an active provisioning lease and fences a save after expiry", async () => {
+	const { status, updatedAt } = site;
+	const configure = () =>
+		router.configure({
+			input: {
+				applicationId: "site",
+				awsAccessKeyId: "test",
+				awsSecretAccessKey: "test",
+			},
+			ctx: { session: { activeOrganizationId: "org" } },
+		});
+	try {
+		site.status = "provisioning";
+		site.updatedAt = new Date();
+		await assert.rejects(configure(), { code: "CONFLICT" });
+		assert.equal(configurationWrites.length, 0);
+		site.updatedAt = new Date(Date.now() - 3601000);
+		await configure();
+		assert.equal(configurationWrites.length, 1);
+		const [id, patch, lease, expected] = configurationWrites[0];
+		assert.equal(id, site.awsDeploymentId);
+		assert.equal(patch.status, "pending");
+		assert.equal(lease, undefined);
+		assert.equal(expected, site.updatedAt);
+	} finally {
+		configurationWrites.length = 0;
+		Object.assign(site, { status, updatedAt });
+	}
+});
 test("provision reports failed database acquisition before acknowledging a background job", async () => {
 	const original = { ...site };
 	try {
