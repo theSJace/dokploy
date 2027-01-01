@@ -35,7 +35,17 @@ end`;
 
 // Docker receives a generated recipe, never a repository Dockerfile. No host
 // mounts, AWS environment, SSH forwarding or Docker socket enter the build.
-export function staticRecipe(command: string, directory: string) {
+export function staticRecipe(
+	command: string,
+	directory: string,
+	envNames: string[] = [],
+) {
+	for (const name of envNames) {
+		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
+			throw new Error(
+				`Invalid static build environment variable name: ${name}`,
+			);
+	}
 	// Removing "./" can expose an absolute Docker path, including "/" itself.
 	const relative = directory.trim().replace(/^\.\//, "");
 	if (path.posix.isAbsolute(relative))
@@ -53,7 +63,7 @@ export function staticRecipe(command: string, directory: string) {
 		throw new Error("Choose a dedicated output directory for builds");
 	const build = command.trim();
 	const ruby = /^bundle\s/.test(build);
-	const hugo = /^hugo\s/.test(build);
+	const hugo = /^hugo(?:\s|$)/.test(build);
 	const image = ruby
 		? process.env.DOKPLOY_STATIC_RUBY_IMAGE
 		: process.env.DOKPLOY_STATIC_NODE_IMAGE;
@@ -112,8 +122,20 @@ export function staticRecipe(command: string, directory: string) {
 				"RUN --network=none if [ -f package.json ]; then npm rebuild; fi",
 			);
 		}
+		// BuildKit excludes secret values from the cache key, so the build step
+		// must differ per deployment without containing any value or its hash.
+		const secrets = envNames.map(
+			(name, i) =>
+				`--mount=type=secret,id=DOKPLOY_BUILD_ENV_${i},env=${name},required=true`,
+		);
 		lines.push(
-			`RUN --network=none ${JSON.stringify(["/bin/sh", "-ec", build])}`,
+			`RUN --network=none ${secrets.length ? secrets.join(" ") + " " : ""}${JSON.stringify(
+				[
+					"/bin/sh",
+					"-ec",
+					envNames.length ? `: ${randomUUID()}\n${build}` : build,
+				],
+			)}`,
 		);
 	}
 	// Reject output symlinks including any symlink in the publish path.
@@ -174,11 +196,25 @@ export async function withStaticOutput(options: {
 	run: (cmd: string) => Promise<unknown>;
 	download?: (remote: string, local: string) => Promise<void>;
 	publish: (local: string) => Promise<void>;
+	env?: Record<string, string>;
 }) {
 	const { code, root, run, download, publish } = options;
-	const recipe = staticRecipe(options.command, options.directory);
+	const entries = Object.entries(options.env ?? {});
+	const recipe = staticRecipe(
+		options.command,
+		options.directory,
+		entries.map(([name]) => name),
+	);
 	const local = await mkdtemp(path.join(tmpdir(), "dokploy-static-"));
 	const target = download ? `/tmp/dokploy-static-${randomUUID()}` : local;
+	const assignments = entries
+		.map(([, value], i) => `DOKPLOY_BUILD_ENV_${i}=${quote([value])}`)
+		.join(" ");
+	const secrets = entries
+		.map(
+			(_, i) => `--secret id=DOKPLOY_BUILD_ENV_${i},env=DOKPLOY_BUILD_ENV_${i}`,
+		)
+		.join(" ");
 	try {
 		const cmd = [
 			"set -eu",
@@ -189,7 +225,11 @@ export async function withStaticOutput(options: {
 			'case "$src/" in "$root/"*) ;; *) exit 1 ;; esac',
 			"printf %s " +
 				quote([Buffer.from(recipe).toString("base64")]) +
-				" | base64 -d | DOCKER_BUILDKIT=1 docker build -f - --output " +
+				" | base64 -d | " +
+				(assignments ? assignments + " " : "") +
+				"DOCKER_BUILDKIT=1 docker build" +
+				(secrets ? " " + secrets : "") +
+				" -f - --output " +
 				quote([`type=local,dest=${target}`]) +
 				' "$src" >> ' +
 				quote([options.log]) +

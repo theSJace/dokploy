@@ -602,6 +602,132 @@ test("build tools follow the requested site and isolate build scripts", () => {
 	assert.match(recipe, /RUN --network=none .*npm run build/);
 	assert.throws(() => build.staticRecipe("", "../outside"));
 });
+test("plain hugo installs hugo without dependency installation", () => {
+	assert.ok(build);
+	const recipe = build.staticRecipe("hugo", "public");
+	assert.match(recipe, /apt-get install -y --no-install-recommends hugo/);
+	assert.doesNotMatch(recipe, /npm install/);
+	assert.doesNotMatch(recipe, /npm rebuild/);
+});
+test("application variables reach only the build command through BuildKit secrets", () => {
+	assert.ok(build);
+	const names = ["VITE_API_URL", "REACT_APP_URL"];
+	const recipe = build.staticRecipe("npm run build", "dist", names);
+	const lines = recipe.split("\n");
+	const buildLine = lines.find(
+		(line) =>
+			line.startsWith("RUN --network=none ") && line.includes("/bin/sh"),
+	);
+	assert.ok(buildLine);
+	for (const [i, name] of names.entries()) {
+		const mount = `--mount=type=secret,id=DOKPLOY_BUILD_ENV_${i},env=${name},required=true`;
+		assert.ok(buildLine.includes(mount));
+	}
+	assert.equal(buildLine.match(/type=secret/g)?.length, names.length);
+	assert.ok(
+		lines.every((line) => line === buildLine || !line.includes("type=secret")),
+	);
+	assert.doesNotMatch(recipe, /DOKPLOY_BUILD_ENV_\d+=/);
+	const again = build.staticRecipe("npm run build", "dist", names);
+	const buildLineAgain = again
+		.split("\n")
+		.find(
+			(line) =>
+				line.startsWith("RUN --network=none ") && line.includes("/bin/sh"),
+		);
+	assert.notEqual(buildLineAgain, buildLine);
+	assert.equal(
+		again
+			.split("\n")
+			.filter((line) => line !== buildLineAgain)
+			.join("\n"),
+		lines.filter((line) => line !== buildLine).join("\n"),
+	);
+	const plain = build.staticRecipe("npm run build", "dist");
+	assert.doesNotMatch(plain, /type=secret/);
+	assert.ok(
+		plain.includes('RUN --network=none ["/bin/sh","-ec","npm run build"]'),
+	);
+	assert.equal(build.staticRecipe("npm run build", "dist", []), plain);
+});
+test("static build secrets pass values to docker build without putting them in the recipe", async () => {
+	assert.ok(build);
+	const env = {
+		VITE_API_URL: "https://api.example.test/a b",
+		REACT_APP_TITLE: "it's $HOME\nsecond line",
+		PATH: "/usr/local/bin",
+	};
+	const entries = Object.entries(env);
+	let cmd;
+	await build.withStaticOutput({
+		code: "/srv/app",
+		root: "/srv/app",
+		command: "npm run build",
+		directory: "dist",
+		log: "/log",
+		env,
+		run: async (command) => {
+			cmd = command;
+		},
+		publish: async () => {},
+	});
+	assert.ok(cmd);
+	const pipe = cmd.indexOf("base64 -d |");
+	const docker = cmd.indexOf("DOCKER_BUILDKIT=1 docker build");
+	assert.ok(pipe >= 0 && docker > pipe);
+	const assignments = cmd.slice(pipe + "base64 -d |".length, docker);
+	for (const [i] of entries.entries()) {
+		assert.ok(assignments.includes(`DOKPLOY_BUILD_ENV_${i}=`));
+		assert.ok(
+			cmd.includes(
+				`--secret id=DOKPLOY_BUILD_ENV_${i},env=DOKPLOY_BUILD_ENV_${i}`,
+			),
+		);
+	}
+	assert.doesNotMatch(assignments, /(?:^|\s)(?:PATH|DOCKER_HOST)=/);
+	const encoded = cmd.match(/printf %s ([^\s|]+) \| base64 -d/);
+	assert.ok(encoded);
+	const recipe = Buffer.from(encoded[1], "base64").toString();
+	for (const [i, [name, value]] of entries.entries()) {
+		assert.ok(
+			recipe.includes(
+				`--mount=type=secret,id=DOKPLOY_BUILD_ENV_${i},env=${name},required=true`,
+			),
+		);
+		assert.equal(recipe.includes(value), false);
+	}
+});
+test("invalid static build variable names are rejected without the value", async () => {
+	assert.ok(build);
+	for (const name of ["1BAD", "BAD-NAME", "A B"])
+		assert.throws(
+			() => build.staticRecipe("npm run build", "dist", [name]),
+			(error) =>
+				error instanceof Error &&
+				error.message.includes(name) &&
+				/Invalid static build environment variable name/.test(error.message),
+		);
+	let ran = false;
+	await assert.rejects(
+		build.withStaticOutput({
+			code: "/srv/app",
+			root: "/srv/app",
+			command: "npm run build",
+			directory: "dist",
+			log: "/log",
+			env: { "BAD-NAME": "private-value" },
+			run: async () => {
+				ran = true;
+			},
+			publish: async () => {},
+		}),
+		(error) =>
+			error instanceof Error &&
+			error.message.includes("BAD-NAME") &&
+			!error.message.includes("private-value"),
+	);
+	assert.equal(ran, false);
+});
 test("publish paths stay inside the builder workspace after stripping ./", () => {
 	assert.ok(build);
 	for (const directory of [".//tmp", " .///tmp/ ", ".//", "/tmp", "../tmp"]) {

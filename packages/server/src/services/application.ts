@@ -17,6 +17,8 @@ import {
 	getBuildCommand,
 	mechanizeDockerContainer,
 } from "@dokploy/server/utils/builders";
+import { getEnvironmentVariablesObject } from "@dokploy/server/utils/docker/utils";
+import { withResolvedVaultRefs } from "@dokploy/server/utils/vault";
 import { mechanizePreviewDockerContainer } from "@dokploy/server/utils/builders/preview";
 import { sendBuildErrorNotifications } from "@dokploy/server/utils/notifications/build-error";
 import { getBuildErrorMessage } from "@dokploy/server/utils/notifications/build-error-message";
@@ -217,6 +219,7 @@ async function publishStatic(
 		application.applicationId,
 	);
 	if (!config) throw new Error("AWS deployment configuration missing");
+	const resolved = await withResolvedVaultRefs(application);
 	await withStaticOutput({
 		root: join(
 			paths(!!serverId).APPLICATIONS_PATH,
@@ -226,6 +229,11 @@ async function publishStatic(
 		code: getBuildAppDirectory({ ...application, buildType: "nixpacks" }),
 		command: config.buildCommand ?? "",
 		directory: config.publishDirectory || "dist",
+		env: getEnvironmentVariablesObject(
+			resolved.env,
+			resolved.environment.project.env,
+			resolved.environment.env,
+		),
 		log,
 		run: (cmd) => (serverId ? execAsyncRemote(serverId, cmd) : execAsync(cmd)),
 		download: serverId
