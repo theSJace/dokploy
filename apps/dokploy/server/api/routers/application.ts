@@ -1,4 +1,5 @@
 import {
+	assertAwsResourcesRemoved,
 	assertPreviewMatchesAuthSettings,
 	assertRepositorySourceAllowed,
 	assertResourceLimitsWrite,
@@ -387,6 +388,8 @@ export const applicationRouter = createTRPCRouter({
 						"The application is being deployed. Wait for it to finish or kill the build before deleting it.",
 				});
 			}
+
+			await assertAwsResourcesRemoved([input.applicationId]);
 
 			const previewDeploymentsList =
 				await findPreviewDeploymentsByApplicationId(input.applicationId);

@@ -344,6 +344,29 @@ async function verifyResourcesRemoved(config: AwsDeployment) {
 	// The stack intentionally retains the S3 bucket. Never delete its contents here.
 }
 
+/**
+ * Deleting an application or project cascades to its AWS record, the only place
+ * that knows which live resources belong to it. Refuse until they are gone.
+ */
+export async function assertAwsResourcesRemoved(applicationIds: string[]) {
+	for (const applicationId of applicationIds) {
+		const config = await findAwsDeploymentByApplicationId(applicationId);
+		if (!config) continue;
+		try {
+			if (config.status === "provisioning" && !provisionExpired(config))
+				throw new Error("AWS provisioning is still running");
+			await verifyResourcesRemoved(config);
+		} catch (cause) {
+			throw new TRPCError({
+				code: "BAD_REQUEST",
+				message:
+					"This would leave an AWS static site online. Remove its Route 53 record and CloudFormation stack in AWS first. If they are already gone, check the saved AWS credentials and try again.",
+				cause,
+			});
+		}
+	}
+}
+
 export const removeAwsDeployment = async (awsDeploymentId: string) => {
 	return db.transaction(async (tx) => {
 		const [config] = await tx

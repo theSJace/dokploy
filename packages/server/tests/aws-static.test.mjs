@@ -1170,6 +1170,26 @@ test("reserved stack names require verified absence before removal", async () =>
 		Object.assign(site, original);
 	}
 });
+test("deleting an application waits until its AWS resources are gone", async () => {
+	const original = { ...site };
+	const check = () => service.assertAwsResourcesRemoved([site.applicationId]);
+	try {
+		Object.assign(site, {
+			cfStackId: null,
+			cloudfrontDistributionId: null,
+			route53HostedZoneId: null,
+			status: "active",
+		});
+		await assert.rejects(check(), /leave an AWS static site online/);
+		missingStack = true;
+		await check();
+		Object.assign(site, { status: "provisioning", updatedAt: new Date() });
+		await assert.rejects(check(), /leave an AWS static site online/);
+	} finally {
+		missingStack = false;
+		Object.assign(site, original);
+	}
+});
 test("reconfiguration preserves account, region and DNS identity", async () => {
 	const original = { ...site };
 	try {
