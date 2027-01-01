@@ -2,6 +2,7 @@
 // Exercise production modules with in-memory AWS, tRPC and DB boundaries.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
 	existsSync,
@@ -608,6 +609,48 @@ test("plain hugo installs hugo without dependency installation", () => {
 	assert.match(recipe, /apt-get install -y --no-install-recommends hugo/);
 	assert.doesNotMatch(recipe, /npm install/);
 	assert.doesNotMatch(recipe, /npm rebuild/);
+});
+test("Node builds load only public production settings after dependency scripts", () => {
+	const recipe = build.staticRecipe("npm run build", "dist", ["VITE_URL"]);
+	const step = recipe
+		.split("\n")
+		.find((line) => line.includes("/src/.env.production"));
+	assert.ok(step);
+	assert.ok(recipe.indexOf(step) > recipe.indexOf("npm rebuild"));
+	assert.ok(recipe.indexOf(step) < recipe.indexOf("npm run build"));
+	assert.match(recipe, /--exclude=\.env\*/);
+	assert.doesNotMatch(build.staticRecipe("", "."), /\/src\/\.env\.production/);
+	const folder = mkdtempSync(path.join(tmpdir(), "static-env-"));
+	try {
+		const source = path.join(folder, "src");
+		mkdirSync(source);
+		const run = () =>
+			execFileSync(
+				"/bin/sh",
+				[
+					"-ec",
+					step
+						.replace("RUN --network=none --mount=type=bind,target=/src ", "")
+						.replaceAll("/src/", "src/"),
+				],
+				{ cwd: folder },
+			);
+		const output = path.join(folder, ".env.production");
+		run();
+		assert.equal(existsSync(output), false);
+		writeFileSync(
+			path.join(source, ".env.production"),
+			'VITE_URL="hello world"\nAPI_SECRET=hidden\nexport REACT_APP_TITLE=demo\n',
+		);
+		writeFileSync(path.join(source, ".env.local"), "VITE_PRIVATE=hidden");
+		run();
+		assert.equal(
+			readFileSync(output, "utf8"),
+			'VITE_URL="hello world"\nexport REACT_APP_TITLE=demo\n',
+		);
+	} finally {
+		rmSync(folder, { recursive: true });
+	}
 });
 test("application variables reach only the build command through BuildKit secrets", () => {
 	assert.ok(build);

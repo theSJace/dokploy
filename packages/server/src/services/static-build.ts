@@ -120,6 +120,9 @@ export function staticRecipe(
 					? "RUN --network=none if [ -f package.json ]; then npm install --offline --include=dev --ignore-scripts; fi"
 					: "RUN --network=none if [ -d /tmp/deps/node_modules ]; then mv /tmp/deps/node_modules .; fi",
 				"RUN --network=none if [ -f package.json ]; then npm rebuild; fi",
+				// Keep dotenv syntax and framework precedence. Never source project
+				// files in the shell or expose private settings to install scripts.
+				"RUN --network=none --mount=type=bind,target=/src if [ -f /src/.env.production ] && [ ! -L /src/.env.production ]; then set -C; awk '/^[[:space:]]*(export[[:space:]]+)?(VITE_|REACT_APP_)[[:alnum:]_.-]+[[:space:]]*=/' /src/.env.production > .env.production; fi",
 			);
 		}
 		// BuildKit excludes secret values from the cache key, so the build step
