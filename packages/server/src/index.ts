@@ -62,6 +62,7 @@ export * from "./services/proprietary/whitelabeling";
 export * from "./services/redirect";
 export * from "./services/redis";
 export * from "./services/registry";
+export * from "./services/repo-scanner";
 export * from "./services/repository-exclusions";
 export * from "./services/resource-limit-profile";
 export * from "./services/rollbacks";
