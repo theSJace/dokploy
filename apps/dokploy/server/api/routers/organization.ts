@@ -1,5 +1,6 @@
 import { db } from "@dokploy/server/db";
 import {
+	assertAwsResourcesRemoved,
 	computeSignInBlock,
 	countActiveApiKeysByUser,
 	deleteOrganization,
@@ -28,6 +29,7 @@ import {
 	organization,
 	organizationRole,
 	passkey,
+	projects,
 	ssoProvider,
 	user,
 } from "@/server/db/schema";
@@ -492,6 +494,24 @@ export const organizationRouter = createTRPCRouter({
 					message: "Delete the cloud servers of this organization first",
 				});
 			}
+
+			const orgProjects = await db.query.projects.findMany({
+				where: eq(projects.organizationId, input.organizationId),
+				columns: {},
+				with: {
+					environments: {
+						columns: {},
+						with: { applications: { columns: { applicationId: true } } },
+					},
+				},
+			});
+			await assertAwsResourcesRemoved(
+				orgProjects.flatMap((project) =>
+					project.environments.flatMap((environment) =>
+						environment.applications.map((a) => a.applicationId),
+					),
+				),
+			);
 
 			const result = await deleteOrganization(input.organizationId);
 

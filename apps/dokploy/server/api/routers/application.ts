@@ -1,4 +1,5 @@
 import {
+	assertAwsResourcesRemoved,
 	assertPreviewMatchesAuthSettings,
 	assertRepositorySourceAllowed,
 	assertResourceLimitsWrite,
@@ -387,6 +388,8 @@ export const applicationRouter = createTRPCRouter({
 						"The application is being deployed. Wait for it to finish or kill the build before deleting it.",
 				});
 			}
+
+			await assertAwsResourcesRemoved([input.applicationId]);
 
 			const previewDeploymentsList =
 				await findPreviewDeploymentsByApplicationId(input.applicationId);
@@ -836,6 +839,15 @@ export const applicationRouter = createTRPCRouter({
 	update: protectedProcedure
 		.input(apiUpdateApplication)
 		.mutation(async ({ input, ctx }) => {
+			if (
+				input.deploymentTarget !== undefined &&
+				ctx.user.role !== "owner" &&
+				ctx.user.role !== "admin"
+			)
+				throw new TRPCError({
+					code: "FORBIDDEN",
+					message: "Only administrators may change the deployment target",
+				});
 			await checkServicePermissionAndAccess(ctx, input.applicationId, {
 				service: ["create"],
 			});

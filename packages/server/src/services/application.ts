@@ -1,3 +1,10 @@
+import { getBuildAppDirectory } from "@dokploy/server/utils/filesystem/directory";
+import { withServerSftp } from "@dokploy/server/utils/process/execAsync";
+import {
+	deployStaticToAWS,
+	findAwsDeploymentByApplicationId,
+} from "./aws-deployment";
+import { withStaticOutput, downloadOutput } from "./static-build";
 import { join } from "node:path";
 import { paths } from "@dokploy/server/constants";
 import { db } from "@dokploy/server/db";
@@ -10,6 +17,8 @@ import {
 	getBuildCommand,
 	mechanizeDockerContainer,
 } from "@dokploy/server/utils/builders";
+import { getEnvironmentVariablesObject } from "@dokploy/server/utils/docker/utils";
+import { withResolvedVaultRefs } from "@dokploy/server/utils/vault";
 import { mechanizePreviewDockerContainer } from "@dokploy/server/utils/builders/preview";
 import { sendBuildErrorNotifications } from "@dokploy/server/utils/notifications/build-error";
 import { getBuildErrorMessage } from "@dokploy/server/utils/notifications/build-error-message";
@@ -200,6 +209,54 @@ const getCloneCommand = async (
 	}
 };
 
+async function publishStatic(
+	application: Awaited<ReturnType<typeof findApplicationById>>,
+	log: string,
+	deploymentId: string,
+) {
+	const serverId = application.buildServerId || application.serverId;
+	const config = await findAwsDeploymentByApplicationId(
+		application.applicationId,
+	);
+	if (!config) throw new Error("AWS deployment configuration missing");
+	const resolved = await withResolvedVaultRefs(application);
+	await withStaticOutput({
+		root: join(
+			paths(!!serverId).APPLICATIONS_PATH,
+			application.appName,
+			"code",
+		),
+		code: getBuildAppDirectory({ ...application, buildType: "nixpacks" }),
+		command: config.buildCommand ?? "",
+		directory: config.publishDirectory || "dist",
+		env: getEnvironmentVariablesObject(
+			resolved.env,
+			resolved.environment.project.env,
+			resolved.environment.env,
+		),
+		log,
+		run: (cmd) => (serverId ? execAsyncRemote(serverId, cmd) : execAsync(cmd)),
+		download: serverId
+			? (from, to) =>
+					withServerSftp(serverId, (sftp) => downloadOutput(sftp, from, to))
+			: undefined,
+		publish: (dir) =>
+			deployStaticToAWS(
+				config,
+				application.appName,
+				dir,
+				async (message) => {
+					try {
+						await appendDeploymentLog({ logPath: log }, serverId, [message]);
+					} catch {
+						console.warn("Could not write AWS deployment log");
+					}
+				},
+				deploymentId,
+			),
+	});
+}
+
 export const deployApplication = async ({
 	applicationId,
 	titleLog = "Manual deployment",
@@ -239,7 +296,8 @@ export const deployApplication = async ({
 			});
 		}
 
-		command += await getBuildCommand(application);
+		if (application.deploymentTarget !== "aws_static")
+			command += await getBuildCommand(application);
 
 		const commandWithLog = `(${command}) >> ${deployment.logPath} 2>&1`;
 		if (serverId) {
@@ -254,12 +312,20 @@ export const deployApplication = async ({
 		});
 		if (!stillExists) return;
 
-		await mechanizeDockerContainer(application);
-		await appendDeploymentLog(
-			deployment,
-			serverId,
-			(await resolveServiceResources(application, "application")).adjustments,
-		);
+		if (application.deploymentTarget === "aws_static") {
+			await publishStatic(
+				application,
+				deployment.logPath,
+				deployment.deploymentId,
+			);
+		} else {
+			await mechanizeDockerContainer(application);
+			await appendDeploymentLog(
+				deployment,
+				serverId,
+				(await resolveServiceResources(application, "application")).adjustments,
+			);
+		}
 		await updateDeploymentStatus(deployment.deploymentId, "done");
 		await updateApplicationStatus(applicationId, "done");
 
@@ -337,7 +403,8 @@ export const rebuildApplication = async ({
 	try {
 		let command = "set -e;";
 		// Check case for docker only
-		command += await getBuildCommand(application);
+		if (application.deploymentTarget !== "aws_static")
+			command += await getBuildCommand(application);
 		const commandWithLog = `(${command}) >> ${deployment.logPath} 2>&1`;
 		if (serverId) {
 			await execAsyncRemote(serverId, commandWithLog);
@@ -350,12 +417,20 @@ export const rebuildApplication = async ({
 		});
 		if (!stillExists) return;
 
-		await mechanizeDockerContainer(application);
-		await appendDeploymentLog(
-			deployment,
-			serverId,
-			(await resolveServiceResources(application, "application")).adjustments,
-		);
+		if (application.deploymentTarget === "aws_static") {
+			await publishStatic(
+				application,
+				deployment.logPath,
+				deployment.deploymentId,
+			);
+		} else {
+			await mechanizeDockerContainer(application);
+			await appendDeploymentLog(
+				deployment,
+				serverId,
+				(await resolveServiceResources(application, "application")).adjustments,
+			);
+		}
 		await updateDeploymentStatus(deployment.deploymentId, "done");
 		await updateApplicationStatus(applicationId, "done");
 

@@ -79,6 +79,10 @@ export const sourceType = pgEnum("sourceType", [
 	"drop",
 ]);
 
+export const deploymentTarget = pgEnum("deploymentTarget", [
+	"server",
+	"aws_static",
+]);
 export const buildType = pgEnum("buildType", [
 	"dockerfile",
 	"heroku_buildpacks",
@@ -216,6 +220,9 @@ export const applications = pgTable("application", {
 	applicationStatus: applicationStatus("applicationStatus")
 		.notNull()
 		.default("idle"),
+	deploymentTarget: deploymentTarget("deploymentTarget")
+		.notNull()
+		.default("server"),
 	buildType: buildType("buildType").notNull().default("nixpacks"),
 	railpackVersion: text("railpackVersion").default("0.15.4"),
 	herokuVersion: text("herokuVersion").default("24"),
@@ -395,6 +402,7 @@ const createSchema = createInsertSchema(applications, {
 		.optional(),
 	triggerType: z.enum(["push", "tag"]).optional(),
 	applicationStatus: z.enum(["idle", "running", "done", "error"]),
+	deploymentTarget: z.enum(["server", "aws_static"]).optional(),
 	buildType: z.enum([
 		"dockerfile",
 		"heroku_buildpacks",

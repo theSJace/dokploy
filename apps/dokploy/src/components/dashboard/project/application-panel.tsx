@@ -13,6 +13,8 @@ import { ShowBuildChooseForm } from "~/components/dashboard/application/build/sh
 import { ShowDeployments } from "~/components/dashboard/application/deployments/show-deployments";
 import { ShowDomains } from "~/components/dashboard/application/domains/show-domains";
 import { ShowEnvironment } from "~/components/dashboard/application/environment/show";
+import { AwsDeploymentSetup } from "~/components/dashboard/application/aws-deployment/aws-deployment-setup";
+import { AwsDeploymentStatus } from "~/components/dashboard/application/aws-deployment/aws-deployment-status";
 import { ShowGeneralApplication } from "~/components/dashboard/application/general/show";
 import { ShowDockerLogs } from "~/components/dashboard/application/logs/show";
 import { ShowPatches } from "~/components/dashboard/application/patches/show-patches";
@@ -29,6 +31,7 @@ import type { CanvasService } from "./services";
 
 export const ApplicationPanel = ({ service }: { service: CanvasService }) => {
 	const applicationId = service.id;
+	const { data: auth } = api.user.get.useQuery();
 	const { deployment } = useSearch({ from: "/_app/project/$projectId" });
 	const { data } = api.application.one.useQuery(
 		{ applicationId },
@@ -108,7 +111,22 @@ export const ApplicationPanel = ({ service }: { service: CanvasService }) => {
 					id: "general",
 					label: "Source",
 					settings: true,
-					content: <ShowGeneralApplication applicationId={applicationId} />,
+					content: (
+						<>
+							<ShowGeneralApplication applicationId={applicationId} />
+							{(auth?.role === "admin" || auth?.role === "owner") &&
+								data &&
+								data.sourceType !== "docker" && (
+									<details>
+										<summary className="cursor-pointer">
+											AWS static hosting
+										</summary>
+										<AwsDeploymentSetup applicationId={applicationId} />
+										<AwsDeploymentStatus applicationId={applicationId} />
+									</details>
+								)}
+						</>
+					),
 				},
 				{
 					id: "build",

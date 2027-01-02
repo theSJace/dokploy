@@ -1,4 +1,5 @@
 import {
+	assertAwsResourcesRemoved,
 	assertServiceRepositoryAllowed,
 	createApplication,
 	createBackup,
@@ -758,6 +759,11 @@ export const projectRouter = createTRPCRouter({
 					});
 				}
 				await checkProjectAccess(ctx, "delete", input.projectId);
+				await assertAwsResourcesRemoved(
+					currentProject.environments.flatMap((environment) =>
+						environment.applications.map((a) => a.applicationId),
+					),
+				);
 				const deletedProject = await deleteProject(input.projectId);
 
 				await audit(ctx, {

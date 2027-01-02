@@ -1,6 +1,7 @@
 import { createTRPCRouter } from "../api/trpc";
 import { adminRouter } from "./routers/admin";
 import { aiRouter } from "./routers/ai";
+import { awsDeploymentRouter } from "./routers/aws-deployment";
 import { applicationRouter } from "./routers/application";
 import { azureDevopsRouter } from "./routers/azure-devops";
 import { backupRouter } from "./routers/backup";
@@ -76,6 +77,7 @@ import { volumeBackupsRouter } from "./routers/volume-backups";
 export const appRouter = createTRPCRouter({
 	admin: adminRouter,
 	application: applicationRouter,
+	awsDeployment: awsDeploymentRouter,
 	backup: backupRouter,
 	bitbucket: bitbucketRouter,
 	network: networkRouter,
