@@ -23,6 +23,7 @@ const otherProjects = [
 	"Gemfile",
 	"pom.xml",
 	"build.gradle",
+	"build.gradle.kts",
 	"composer.json",
 	"Cargo.toml",
 	"pnpm-workspace.yaml",

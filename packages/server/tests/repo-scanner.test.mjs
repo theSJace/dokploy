@@ -21,6 +21,14 @@ for (const [label, files, expected = "unknown"] of [
 	["empty directory", {}],
 	["unsupported language", { "go.mod": "module demo" }],
 	["mixed project", { "go.mod": "module demo", "index.html": html }],
+	[
+		"Gradle Kotlin DSL with Node metadata",
+		{ "build.gradle.kts": "plugins {}", "package.json": manifest },
+	],
+	[
+		"Gradle Kotlin DSL with HTML",
+		{ "build.gradle.kts": "plugins {}", "index.html": html },
+	],
 	["ambiguous entry points", { "package.json": manifest, "index.html": html }],
 	["invalid JSON", { "package.json": "{" }],
 	["empty manifest", { "package.json": "" }],
