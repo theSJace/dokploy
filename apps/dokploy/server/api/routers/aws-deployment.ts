@@ -7,7 +7,7 @@ import {
 	getBuildAppDirectory,
 	provisionExpired,
 	removeAwsDeployment,
-	scanRepository,
+	scanAwsRepository,
 	startAWSProvisioning,
 	updateAwsDeployment,
 	withServerSftp,
@@ -217,9 +217,9 @@ export const awsDeploymentRouter = createTRPCRouter({
 
 			try {
 				const serverId = application.buildServerId || application.serverId;
-				if (!serverId) return await scanRepository(repoRoot);
+				if (!serverId) return await scanAwsRepository(repoRoot);
 				return await withServerSftp(serverId, (sftp) =>
-					scanRepository(repoRoot, sftp),
+					scanAwsRepository(repoRoot, sftp),
 				);
 			} catch (err: any) {
 				throw new TRPCError({

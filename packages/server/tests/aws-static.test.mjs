@@ -300,7 +300,7 @@ for (const n of [
 	"getBuildAppDirectory",
 	"provisionAWSInfrastructure",
 	"removeAwsDeployment",
-	"scanRepository",
+	"scanAwsRepository",
 ])
 	mocks[n] = n === "provisionAWSInfrastructure" ? async () => site : () => site;
 const configurationWrites = [];
@@ -374,7 +374,9 @@ delete globalThis.awsFixture;
 process.env.DOKPLOY_AWS_ENCRYPTION_KEY = randomBytes(32).toString("base64");
 if (service.sealAwsCredentials)
 	Object.assign(site, service.sealAwsCredentials(site));
-const { scanRepository } = await import("../src/services/repo-scanner.ts");
+const { scanAwsRepository } = await import(
+	"../src/services/aws-repo-scanner.ts"
+);
 const dir = mkdtempSync(path.join(tmpdir(), "aws-test-"));
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 const sync = () => service.syncStaticFilesWithS3(site, dir, () => {});
@@ -936,7 +938,7 @@ test("uploads are bounded and async logging errors are observed", async () => {
 	assert.match(seen.at(-1), /Sync complete/);
 });
 test("scanner uses remote config, distinguishes SSR, and reports missing clones", async () => {
-	await assert.rejects(scanRepository(path.join(dir, "missing")), /cloned/);
+	await assert.rejects(scanAwsRepository(path.join(dir, "missing")), /cloned/);
 	for (const output of ["standalone", "export"]) {
 		const remote = {
 			readdir: (_dir, cb) =>
@@ -957,7 +959,7 @@ test("scanner uses remote config, distinguishes SSR, and reports missing clones"
 					),
 				),
 		};
-		const result = await scanRepository("/remote", remote);
+		const result = await scanAwsRepository("/remote", remote);
 		assert.equal(
 			result.recommendedDeploymentTarget,
 			output === "export" ? "aws_static" : "server",
@@ -1089,7 +1091,7 @@ test("framework detection takes precedence over generic tooling", async () => {
 			dependencies: { "@sveltejs/kit": "2", vite: "5" },
 		});
 		assert.equal(
-			(await scanRepository(project)).recommendedDeploymentTarget,
+			(await scanAwsRepository(project)).recommendedDeploymentTarget,
 			"server",
 		);
 		write("package.json", {
@@ -1109,12 +1111,12 @@ test("framework detection takes precedence over generic tooling", async () => {
 			},
 		});
 		assert.equal(
-			(await scanRepository(project)).recommendedPublishDirectory,
+			(await scanAwsRepository(project)).recommendedPublishDirectory,
 			"dist/custom/browser",
 		);
 		write("Gemfile", "");
 		write("_config.yml", "");
-		assert.equal((await scanRepository(project)).detectedType, "jekyll");
+		assert.equal((await scanAwsRepository(project)).detectedType, "jekyll");
 	} finally {
 		rmSync(project, { recursive: true });
 	}
@@ -1311,7 +1313,7 @@ test("scanner reads only listed regular Angular configs and never publishes gene
 			cb(null, Buffer.from(JSON.stringify(pkg)));
 		},
 	};
-	await scanRepository("/repo", remote);
+	await scanAwsRepository("/repo", remote);
 	assert.deepEqual(reads, ["/repo/package.json"]);
 	for (const build of [
 		"tsc",
@@ -1319,7 +1321,7 @@ test("scanner reads only listed regular Angular configs and never publishes gene
 		"builder --dest /etc",
 	]) {
 		pkg = { scripts: { build }, dependencies: { "@nestjs/core": "10" } };
-		const result = await scanRepository("/repo", remote);
+		const result = await scanAwsRepository("/repo", remote);
 		assert.equal(result.recommendedDeploymentTarget, "server");
 		assert.equal(result.recommendedPublishDirectory, null);
 	}

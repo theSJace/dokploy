@@ -1,6 +1,6 @@
 "use client";
 
-import type { ScanResult } from "@dokploy/server";
+import type { AwsScanResult } from "@dokploy/server";
 import {
 	AlertCircle,
 	CheckCircle2,
@@ -29,7 +29,7 @@ import { api } from "~/utils/api";
 interface Props {
 	applicationId: string;
 	/** Called when user clicks "Apply Recommendations" with the scan result */
-	onApply?: (result: ScanResult) => void;
+	onApply?: (result: AwsScanResult) => void;
 }
 
 const confidenceColor = {
@@ -49,7 +49,7 @@ const deploymentTargetIcon = {
 } as const;
 
 export const RepoScanRecommendation = ({ applicationId, onApply }: Props) => {
-	const [scanResult, setScanResult] = useState<ScanResult | null>(null);
+	const [scanResult, setScanResult] = useState<AwsScanResult | null>(null);
 	const [dismissed, setDismissed] = useState(false);
 
 	const { mutateAsync: scan, isPending: isScanning } =
