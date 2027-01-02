@@ -937,6 +937,30 @@ test("uploads are bounded and async logging errors are observed", async () => {
 	});
 	assert.match(seen.at(-1), /Sync complete/);
 });
+test("local classification stays separate from AWS deployment recommendations", async () => {
+	const { scanRepository } = await import("../src/services/repo-scanner.ts");
+	const root = mkdtempSync(path.join(tmpdir(), "scanner-contract-"));
+	try {
+		writeFileSync(
+			path.join(root, "index.html"),
+			"<!doctype html><h1>Demo</h1>",
+		);
+		assert.deepEqual(await scanRepository(root), {
+			detectedType: "static_html",
+		});
+		assert.equal(
+			(await scanAwsRepository(root)).recommendedDeploymentTarget,
+			"aws_static",
+		);
+		writeFileSync(path.join(root, "Dockerfile"), "FROM scratch");
+		assert.deepEqual(await scanRepository(root), { detectedType: "unknown" });
+		const recommendation = await scanAwsRepository(root);
+		assert.equal(recommendation.detectedType, "docker");
+		assert.equal(recommendation.recommendedDeploymentTarget, "server");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
 test("scanner uses remote config, distinguishes SSR, and reports missing clones", async () => {
 	await assert.rejects(scanAwsRepository(path.join(dir, "missing")), /cloned/);
 	for (const output of ["standalone", "export"]) {
