@@ -294,6 +294,23 @@ const supportedCases = [
 		},
 	],
 	[
+		"Next.js static export with unrelated property ternary",
+		{
+			"package.json": '{"name":"web","dependencies":{"next":"^15"}}',
+			"next.config.ts":
+				'const cfg: Record<string, unknown> = { output: "export" as const, basePath: process.env.BASE ? "/docs" : "" };\nexport default cfg;\n',
+		},
+		[],
+		{
+			detectedType: "nextjs_static",
+			recommendedBuildType: "nixpacks",
+			recommendedDeploymentTarget: "aws_static",
+			recommendedBuildCommand: "npm run build",
+			recommendedPublishDirectory: "out",
+			confidence: "high",
+		},
+	],
+	[
 		"Next.js SSR without config",
 		{ "package.json": '{"name":"web","dependencies":{"next":"^15"}}' },
 		[],
@@ -329,6 +346,40 @@ const supportedCases = [
 			"package.json": '{"name":"web","dependencies":{"next":"^15"}}',
 			"next.config.mjs":
 				"export default process.env.STATIC ? { output: 'export' } : { output: 'standalone' };\n",
+		},
+		[],
+		{
+			detectedType: "nextjs_ssr",
+			recommendedBuildType: "nixpacks",
+			recommendedDeploymentTarget: "server",
+			recommendedBuildCommand: null,
+			recommendedPublishDirectory: null,
+			confidence: "high",
+		},
+	],
+	[
+		"Next.js SSR with conditional export fallback to empty object",
+		{
+			"package.json": '{"name":"web","dependencies":{"next":"^15"}}',
+			"next.config.mjs":
+				"export default process.env.STATIC ? { output: 'export' } : {};\n",
+		},
+		[],
+		{
+			detectedType: "nextjs_ssr",
+			recommendedBuildType: "nixpacks",
+			recommendedDeploymentTarget: "server",
+			recommendedBuildCommand: null,
+			recommendedPublishDirectory: null,
+			confidence: "high",
+		},
+	],
+	[
+		"Next.js SSR with conditional export inside if branch",
+		{
+			"package.json": '{"name":"web","dependencies":{"next":"^15"}}',
+			"next.config.mjs":
+				"let cfg = {};\nif (process.env.STATIC) { cfg = { output: 'export' }; }\nexport default cfg;\n",
 		},
 		[],
 		{
@@ -452,6 +503,33 @@ const supportedCases = [
 				projects: {
 					web: {
 						architect: {
+							build: {
+								builder: "@angular-devkit/build-angular:application",
+								options: { outputPath: "dist/web" },
+							},
+						},
+					},
+				},
+			}),
+		},
+		[],
+		{
+			detectedType: "angular",
+			recommendedBuildType: "nixpacks",
+			recommendedDeploymentTarget: "aws_static",
+			recommendedBuildCommand: "npm run build -- --configuration production",
+			recommendedPublishDirectory: "dist/web/browser",
+			confidence: "medium",
+		},
+	],
+	[
+		"Angular static (targets.build with :application builder)",
+		{
+			"package.json": '{"dependencies":{"@angular/core":"^19"}}',
+			"angular.json": JSON.stringify({
+				projects: {
+					web: {
+						targets: {
 							build: {
 								builder: "@angular-devkit/build-angular:application",
 								options: { outputPath: "dist/web" },
@@ -680,6 +758,13 @@ const unknownCases = [
 		{
 			"package.json": '{"dependencies":{"next":"^15"}}',
 			"index.html": html,
+		},
+	],
+	[
+		"Vite with non-HTML index.html",
+		{
+			"package.json": '{"devDependencies":{"vite":"^6"}}',
+			"index.html": "not a site",
 		},
 	],
 	["invalid JSON", { "package.json": "{" }],

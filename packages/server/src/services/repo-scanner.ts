@@ -223,10 +223,85 @@ function isSafeRelativeSegment(value: string) {
 	);
 }
 
+async function isRecognisableHtml(htmlPath: string) {
+	const prefix = await readPrefix(htmlPath, htmlPrefix);
+	let markup = prefix.toString().trimStart();
+	while (markup.startsWith("<!--")) {
+		const end = markup.indexOf("-->", 4);
+		if (end < 0) return false;
+		markup = markup.slice(end + 3).trimStart();
+	}
+	return /^<(?:!doctype\s+html|html|head|body|title|main|div|h1|p)(?:\s[^<>]*)?>/i.test(
+		markup,
+	);
+}
+
+function isConditionalBrace(source: string, braceIndex: number) {
+	let i = braceIndex - 1;
+	while (i >= 0 && /\s/.test(source[i] ?? "")) i -= 1;
+	if (i < 0) return false;
+
+	const ch = source[i] ?? "";
+	if (ch === "?" || ch === ":") return true;
+	if ((ch === "&" || ch === "|") && source[i - 1] === ch) return true;
+
+	if (ch === ")") {
+		let depth = 1;
+		i -= 1;
+		while (i >= 0 && depth > 0) {
+			const c = source[i] ?? "";
+			if (c === ")") depth += 1;
+			else if (c === "(") depth -= 1;
+			i -= 1;
+		}
+		while (i >= 0 && /\s/.test(source[i] ?? "")) i -= 1;
+		const end = i + 1;
+		while (i >= 0 && /[a-zA-Z0-9_$]/.test(source[i] ?? "")) i -= 1;
+		return source.slice(i + 1, end) === "if";
+	}
+
+	const end = i + 1;
+	while (i >= 0 && /[a-zA-Z0-9_$]/.test(source[i] ?? "")) i -= 1;
+	return source.slice(i + 1, end) === "else";
+}
+
+function isUnconditionalStaticExport(stripped: string) {
+	if (nextNonExportOutputPattern.test(stripped)) return false;
+	const match = nextStaticExportPattern.exec(stripped);
+	if (!match || match.index === undefined) return false;
+
+	const keyOffset = match[0].search(/["']?output/);
+	const targetIndex = match.index + Math.max(0, keyOffset);
+
+	const braceStack: boolean[] = [];
+	let quote: "'" | '"' | "`" | null = null;
+	for (let i = 0; i < targetIndex; i += 1) {
+		const ch = stripped[i] ?? "";
+		if (quote) {
+			if (ch === "\\") {
+				i += 1;
+				continue;
+			}
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === "`") {
+			quote = ch;
+			continue;
+		}
+		if (ch === "{") {
+			braceStack.push(isConditionalBrace(stripped, i));
+		} else if (ch === "}") {
+			braceStack.pop();
+		}
+	}
+
+	return braceStack.length > 0 && braceStack.every((cond) => !cond);
+}
+
 async function detectNextJs(root: string): Promise<ScanResult> {
 	let configCount = 0;
 	let exportConfigFile: string | null = null;
-	let hasNonExportOutput = false;
 
 	for (const cfgFile of NEXT_CONFIG_FILES) {
 		const cfgPath = join(root, cfgFile);
@@ -237,11 +312,10 @@ async function detectNextJs(root: string): Promise<ScanResult> {
 			return unknownResult("Unreadable Next.js configuration");
 		configCount += 1;
 		const stripped = stripJsComments(content);
-		if (nextNonExportOutputPattern.test(stripped)) hasNonExportOutput = true;
-		if (nextStaticExportPattern.test(stripped)) exportConfigFile = cfgFile;
+		if (isUnconditionalStaticExport(stripped)) exportConfigFile = cfgFile;
 	}
 
-	if (configCount === 1 && exportConfigFile && !hasNonExportOutput) {
+	if (configCount === 1 && exportConfigFile) {
 		return createScanResult(NEXTJS_STATIC_RECOMMENDATION, [
 			`${exportConfigFile} has output: 'export'`,
 		]);
@@ -542,7 +616,7 @@ export async function scanRepository(repoPath: string): Promise<ScanResult> {
 				// Vite uses a root index.html entry point alongside package.json.
 				if (
 					result.detectedType !== "vite" ||
-					!(await verifyReadableRegularFile(htmlPath))
+					!(await isRecognisableHtml(htmlPath))
 				) {
 					return unknownResult("Conflicting project markers found");
 				}
@@ -551,16 +625,7 @@ export async function scanRepository(repoPath: string): Promise<ScanResult> {
 		}
 
 		if (htmlStat) {
-			const prefix = await readPrefix(htmlPath, htmlPrefix);
-			let markup = prefix.toString().trimStart();
-			while (markup.startsWith("<!--")) {
-				const end = markup.indexOf("-->", 4);
-				if (end < 0) return unknownResult("Unreadable index.html");
-				markup = markup.slice(end + 3).trimStart();
-			}
-			return /^<(?:!doctype\s+html|html|head|body|title|main|div|h1|p)(?:\s[^<>]*)?>/i.test(
-				markup,
-			)
+			return (await isRecognisableHtml(htmlPath))
 				? createScanResult(STATIC_HTML_RECOMMENDATION)
 				: unknownResult("index.html does not contain recognisable HTML");
 		}
